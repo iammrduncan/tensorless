@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmvq-q2-sm60.cuh"
 #include "convrot.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -2425,11 +2426,36 @@ void ggml_cuda_mul_mat_vec_q(
                         qc.ne10_padded == ne10_padded && qc.type == q8_layout &&
                         qc.dev == ctx.device;
 
+    // sm_60 Q2_0 staged layout of this src1 (3-8 columns, mmvq-q2-sm60.cu), kept with its q8_1 entry: the first Q2_0
+    // matmul that consumes it builds it (in the quantize, or a pre-pass on a hit), and its siblings reuse it.
+    // GGML_CUDA_Q2S_STAGE=0 turns it off.
+    static const bool q2s_stage_disabled = getenv("GGML_CUDA_Q2S_STAGE") != nullptr && atoi(getenv("GGML_CUDA_Q2S_STAGE")) == 0;
+    const bool q2s_want = q8_cacheable && !q2s_stage_disabled && !ids && !fusion && src0->type == GGML_TYPE_Q2_0 &&
+                          ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+                          ggml_cuda_mmv_q2_0_sm60_stage_ok(ne00, ne11) &&
+                          ggml_cuda_mmv_q2_0_sm60_enabled(ggml_cuda_info().devices[ctx.device].cc) &&
+                          ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                          ggml_cuda_mmv_q2_0_sm60_ternary(src0->data, ggml_nbytes(src0)/sizeof(block_q2_0), stream);
+    // the staged layout's buffer: grow-only, an outgrown one is retired like the q8_1 buffer
+    auto q2s_reserve = [&](const size_t bytes) {
+        if (qc.q2s_dev != ctx.device || qc.q2s_cap < bytes) {
+            if (qc.q2s_ptr != nullptr) {
+                qc.retired.push_back({ qc.q2s_ptr, qc.q2s_cap, qc.q2s_dev });
+            }
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &qc.q2s_ptr, bytes, ctx.device));
+            qc.q2s_cap = bytes;
+            qc.q2s_dev = ctx.device;
+        }
+    };
+
     ggml_cuda_pool_alloc<char> src1_q8_1_local(ctx.pool());
     char * src1_q8_1 = nullptr;
 
     if (q8_hit) {
         ctx.fusion_stats.q8_cache_hits++;
+        if (q2s_want && qc.q2s_valid) {
+            ctx.fusion_stats.q2s_stage_hits++;
+        }
         src1_q8_1 = qc.ptr;
     } else {
         if (q8_cacheable) {
@@ -2454,6 +2480,7 @@ void ggml_cuda_mul_mat_vec_q(
             qc.size        = q8_bytes;
             qc.ne10_padded = ne10_padded;
             qc.type        = q8_layout;
+            qc.q2s_valid   = false; // the staged layout of the entry this replaces
         } else {
             src1_q8_1 = src1_q8_1_local.alloc(q8_bytes);
         }
@@ -2465,11 +2492,23 @@ void ggml_cuda_mul_mat_vec_q(
             ggml_cuda_convrot_quantize_q8_1(
                 src1_d, src1_q8_1, ne10, s11, s12, s13,
                 ne10_padded, ne11, ne12, ne13, stream);
+        } else if (q2s_want) {
+            // the same q8_1 blocks, and the Q2_0 staged layout from the same registers, in one launch
+            q2s_reserve(ggml_cuda_mmv_q2_0_sm60_pre_bytes(ne10, ne11));
+            ggml_cuda_mmv_q2_0_sm60_quantize_stage(src1_d, s11, src1_q8_1, qc.q2s_ptr, ne10, ne11, stream);
+            qc.q2s_valid = true;
         } else {
             quantize_row_q8_1_cuda(
                 src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13,
                 ne10_padded, ne11, ne12, ne13, stream);
         }
+    }
+
+    // a cached src1 whose staged layout is not built yet (its first consumer was not a 3-column Q2_0 matmul)
+    if (q2s_want && !qc.q2s_valid) {
+        q2s_reserve(ggml_cuda_mmv_q2_0_sm60_pre_bytes(ne10, ne11));
+        ggml_cuda_mmv_q2_0_sm60_stage(src1_q8_1, qc.q2s_ptr, ne10, ne11, ne10_padded/QK8_1, stream);
+        qc.q2s_valid = true;
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -2493,6 +2532,16 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    // sm_60 Q2_0: exact-integer HFMA2 GEMV, the codes decoded once per row for every column.
+    if (src0->type == GGML_TYPE_Q2_0 && !ids && !fusion && !convrot && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            ggml_cuda_mmv_q2_0_sm60_enabled(ggml_cuda_info().devices[ctx.device].cc) &&
+            ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+            ggml_cuda_mmv_q2_0_sm60_ternary(src0->data, ggml_nbytes(src0)/sizeof(block_q2_0), stream) &&
+            ggml_cuda_mmv_q2_0_sm60(src0->data, src1_q8_1, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst, ctx.pool(), stream,
+                                    q2s_want ? (const void *) qc.q2s_ptr : nullptr)) {
+        return;
+    }
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,

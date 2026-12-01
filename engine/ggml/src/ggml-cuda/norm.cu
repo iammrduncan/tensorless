@@ -1432,6 +1432,7 @@ void ggml_cuda_op_rms_norm_fused_pre_add(ggml_backend_cuda_context & ctx,
             qc.ne10_padded = ne10_padded;
             qc.type        = q8_swizzle ? GGML_TYPE_IQ4_XS : GGML_TYPE_Q8_0;
             qc.dev         = ctx.device;
+            qc.q2s_valid   = false; // the staged layout of the entry this replaces
             }
             return;
         }

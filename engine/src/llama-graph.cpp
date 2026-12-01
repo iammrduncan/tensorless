@@ -1842,9 +1842,11 @@ llm_graph_qkv llm_graph_context::build_qkv(
 
     ggml_tensor * Qcur, * Kcur, * Vcur;
 
-    // a fused wqkv serves one-token decode; batched ubatches take the separate views of it when the layer has them (wq set),
-    // so their GEMMs keep the shapes and rounding of the separate weights
-    if (layer.wqkv && (n_tokens == 1 || !layer.wq)) {
+    // a fused wqkv serves one-token decode and draft-verify batches (up to 8 tokens, no LoRA adapter: build_lora_mm looks
+    // adapters up per weight); longer ubatches take the separate views of it when the layer has them (wq set), so their
+    // GEMMs keep the shapes and rounding of the separate weights
+    const bool fused_ok = n_tokens == 1 || (n_tokens <= 8 && (!loras || loras->empty()));
+    if (layer.wqkv && (fused_ok || !layer.wq)) {
         // fused QKV path
         ggml_tensor * qkv = build_lora_mm(layer.wqkv, cur, layer.wqkv_s);
         cb(qkv, "wqkv", il);
@@ -1861,9 +1863,9 @@ llm_graph_qkv llm_graph_context::build_qkv(
             qkv = ggml_clamp(ctx0, qkv, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(qkv, "wqkv_clamped", il);
         }
+        // one token: each view's token stride is its own size, so Q, K and V are contiguous like the separate outputs
+        auto tok_stride = [&](int64_t n) { return n_tokens == 1 ? ggml_row_size(qkv->type, n) : qkv->nb[1]; };
         if (reshape) {
-            // one token: each view's token stride is its own size, so Q, K and V are contiguous like the separate outputs
-            auto tok_stride = [&](int64_t n) { return n_tokens == 1 ? ggml_row_size(qkv->type, n) : qkv->nb[1]; };
             Qcur = ggml_view_3d(ctx0, qkv, n_embd_head_q, n_head_q, n_tokens,
                 ggml_row_size(qkv->type, n_embd_head_q), tok_stride(n_embd_q), 0);
             Kcur = ggml_view_3d(ctx0, qkv, n_embd_head_k, n_head_k, n_tokens,
@@ -1873,16 +1875,17 @@ llm_graph_qkv llm_graph_context::build_qkv(
                 ggml_row_size(qkv->type, n_embd_head_v), tok_stride(n_embd_head_v * n_head_v),
                 ggml_row_size(qkv->type, n_embd_q + n_embd_k));
         } else {
-            Qcur = ggml_view_2d(ctx0, qkv, n_embd_q, n_tokens, qkv->nb[1], 0);
-            Kcur = ggml_view_2d(ctx0, qkv, n_embd_k, n_tokens, qkv->nb[1],
+            Qcur = ggml_view_2d(ctx0, qkv, n_embd_q, n_tokens, tok_stride(n_embd_q), 0);
+            Kcur = ggml_view_2d(ctx0, qkv, n_embd_k, n_tokens, tok_stride(n_embd_k),
                 ggml_row_size(qkv->type, n_embd_q));
-            Vcur = ggml_view_2d(ctx0, qkv, n_embd_head_v * n_head_v, n_tokens, qkv->nb[1],
+            Vcur = ggml_view_2d(ctx0, qkv, n_embd_head_v * n_head_v, n_tokens, tok_stride(n_embd_head_v * n_head_v),
                 ggml_row_size(qkv->type, n_embd_q + n_embd_k));
-        }
-        if (!reshape) {
-            Qcur = ggml_cont(ctx0, Qcur);
-            Kcur = ggml_cont(ctx0, Kcur);
-            Vcur = ggml_cont(ctx0, Vcur);
+            // a single token's views are contiguous already; several tokens' rows are strided by the whole fused row
+            if (n_tokens > 1) {
+                Qcur = ggml_cont(ctx0, Qcur);
+                Kcur = ggml_cont(ctx0, Kcur);
+                Vcur = ggml_cont(ctx0, Vcur);
+            }
         }
     } else {
         // separate Q/K/V path

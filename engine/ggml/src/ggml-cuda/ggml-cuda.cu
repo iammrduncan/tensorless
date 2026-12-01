@@ -776,6 +776,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     };
 
     free_buf(q8_cache.ptr, q8_cache.dev);
+    free_buf(q8_cache.q2s_ptr, q8_cache.q2s_dev);
     for (const auto & r : q8_cache.retired) {
         free_buf(r.ptr, r.dev);
     }
@@ -785,6 +786,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
 
     q8_cache.ptr = nullptr;
+    q8_cache.q2s_ptr = nullptr;
     q8_cache.retired.clear();
     tq_rot_cache.ptr = nullptr;
     tq_rot_cache.retired.clear();
@@ -4258,6 +4260,8 @@ static bool ggml_cuda_match_moe_tail_decode(
 }
 
 
+static bool ggml_cuda_should_fuse_rms_norm_scale(const ggml_tensor * rms_norm, const ggml_tensor * scale);
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -4345,6 +4349,18 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
+    }
+
+    std::initializer_list<enum ggml_op> rms_norm_scale_ops = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+
+    if (is_equal(rms_norm_scale_ops, ops) && ggml_can_fuse(cgraph, node_idx, ops)) {
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * scale    = cgraph->nodes[node_idx + 1];
+        if (ggml_cuda_should_fuse_rms_norm_scale(rms_norm, scale)) {
+            int out_nodes[] = { node_idx + 1 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
     }
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
@@ -4574,9 +4590,11 @@ static int ggml_cuda_fuse_elem_chain(ggml_backend_cuda_context & ctx, const ggml
 
             if (!chain_ok_tensor(a)) break;
             if (binary && !chain_ok_tensor(b)) break;
-            // operand may be same-shape, or a single value broadcast over the run
-            const bool a_b = chain_ok_tensor(a) && (ggml_are_same_shape(a, nd) || ggml_nelements(a) == 1);
-            const bool b_b = !binary || (chain_ok_tensor(b) && (ggml_are_same_shape(b, nd) || ggml_nelements(b) == 1));
+            // operand may be same-shape, a single value broadcast over the run, or one row (ne[0] values) repeated
+            // over the run's rows: the GDN alpha + ssm_dt bias at verify widths T > 1
+            const auto row_b = [nd](const ggml_tensor * t) { return t->ne[0] == nd->ne[0] && ggml_nelements(t) == nd->ne[0]; };
+            const bool a_b = chain_ok_tensor(a) && (ggml_are_same_shape(a, nd) || ggml_nelements(a) == 1 || row_b(a));
+            const bool b_b = !binary || (chain_ok_tensor(b) && (ggml_are_same_shape(b, nd) || ggml_nelements(b) == 1 || row_b(b)));
             if (!a_b || !b_b) break;
 
             const ggml_tensor * other = nullptr;
@@ -4605,7 +4623,10 @@ static int ggml_cuda_fuse_elem_chain(ggml_backend_cuda_context & ctx, const ggml
                 if (is_intermediate) break;
             }
 
-            desc.bcast[len]         = other ? (ggml_nelements(other) == 1 ? 1 : 0) : 0;
+            // bcast: 0 same shape, 1 one value, 2 one row of ne[0] values repeated over the run
+            const bool other_row = other && !ggml_are_same_shape(other, nd) && ggml_nelements(other) != 1;
+            desc.bcast[len]         = other ? (ggml_nelements(other) == 1 ? 1 : (other_row ? 2 : 0)) : 0;
+            desc.period[len]        = other_row ? (int) nd->ne[0] : 0;
             desc.code[len]          = code;
             desc.other[len]         = other ? (const float *) other->data : nullptr;
             desc.chain_is_lhs[len]  = chain_lhs;
@@ -5111,6 +5132,7 @@ static bool ggml_cuda_try_swiglu_q8(ggml_backend_cuda_context & ctx, ggml_cgraph
     qc.size        = q8_bytes;
     qc.ne10_padded = npad;
     qc.type        = GGML_TYPE_Q8_0;
+    qc.q2s_valid   = false; // the staged layout of the entry this replaces
     return true;
 }
 
@@ -7815,6 +7837,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "q8_cache_hits") == 0) {
         return ctx->fusion_stats.q8_cache_hits;
+    }
+    if (strcmp(name, "q2s_stage_hits") == 0) {
+        return ctx->fusion_stats.q2s_stage_hits;
     }
     if (strcmp(name, "fused_add") == 0) {
         return ctx->fusion_stats.fused_add;
