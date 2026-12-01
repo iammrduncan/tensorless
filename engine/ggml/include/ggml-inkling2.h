@@ -21,6 +21,21 @@ enum ink2_fmt {
     INK2_NVFP4 = 7, INK2_LM6 = 8, INK2_LM8 = 9,
 };
 
+// Extra GGML_INK2_GLUE sub-ops (ggml_ink2_glue takes any int as op; numbered here so ggml.h stays unchanged).
+// One-token decode sibling bundles: kernels that are ready together share one launch through extra 256-thread
+// blocks, each replaying the replaced kernel's thread partition and reduction tree (bitwise).
+// INK2_GLUE_CLIP3X: the q/k/rel clips (as GGML_INK2_GLUE_CLIP3) plus the per-head V rms_norm (rms_norm_f32<256>)
+//   and the sink GEMV (mul_mat_vec_f<float, float, 1, 256>). srcs: q, q_scale, tau, k, rel, rel_scale, v, sink
+//   weight [n, H], x [n]; op params 3..5 the clip thresholds, 6 the norm eps; result [q | k | rel | v | sink].
+// INK2_GLUE_TABLE_SR2: the relative-bias table (GGML_INK2_GLUE_TABLE) plus the K and V f16 cache stores
+//   (GGML_INK2_GLUE_SET_ROWS2). srcs: proj, r, sink, then the srcs of the two set_rows; result: the table.
+#define INK2_GLUE_CLIP3X    11
+#define INK2_GLUE_TABLE_SR2 12
+// INK2_GLUE_RHT_ROUTER: the gu input rotation of a 2304-wide x (ink2_rht_split_t_kernel<32, 72, 2>) plus the router
+//   GEMV on the same x (mul_mat_vec_f<float, float, 1, 256>). srcs: x, Bt, signs_in, router weight [n, n_exp];
+//   i0 = a (32), f0 = the rotation scale; result [rot(x) | logits].
+#define INK2_GLUE_RHT_ROUTER 13
+
 // (k bits per weight, g weights per state, log2 of the table size, hashed)
 struct ink2_trellis_params { int k, g, log2K, hashed; };
 

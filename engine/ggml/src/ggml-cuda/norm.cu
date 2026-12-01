@@ -861,12 +861,116 @@ static bool rms_norm_f32_emit_cuda(const float * x, float * dst, const float * m
 
 // Returns false outside the envelope (1024 < ncols <= 8192 is the cached one-CTA-per-row geometry); the caller
 // then takes the generic kernel.
+// Single-row RMS norm (1024 < ncols <= 8192) times a plain 1-D weight, bitwise rms_norm_f32<1024, true> (cached path)
+// or rms_norm_f32_plain<1024, NS> (pre_add), on 256 threads instead of 1024: thread t plays the 1024-thread block's
+// threads t + 256 j (j < 4), each with its own running sum over cols (t + 256 j) + 1024 k in the same order. Those
+// virtual threads' lanes are t's lane, so each warp's butterfly on partial j is virtual warp w + 8 j's, and the 32
+// warp sums are reduced as block_reduce reduces them. Same scale, same (scale * x) * w store.
+template <int NS, bool pre_add>
+static __global__ void __launch_bounds__(256) rms_norm_f32_v1024(const float * x, const float * pre_b, float * pre_dst,
+                                                                const float * mul, float * dst, const int ncols,
+                                                                const float eps, const int64_t stride_row) {
+    ggml_cuda_pdl_lc();
+    const int tid = threadIdx.x;
+    // one block a row (multi-row calls: rows stride_row apart, dst contiguous); one-row calls have blockIdx.x 0
+    x   += blockIdx.x * stride_row;
+    dst += blockIdx.x * (int64_t) ncols;
+    float tmp[4];
+    float xv[4][NS];
+    float mulv[4][NS];
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        tmp[j] = 0.0f;
+    }
+#pragma unroll
+    for (int k = 0; k < NS; ++k) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = tid + 256*j + 1024*k;
+            float     xi  = 0.0f;
+            if (col < ncols) {
+                if constexpr (pre_add) {
+                    xi           = x[col] + pre_b[col];
+                    pre_dst[col] = xi;
+                } else {
+                    xi = x[col];
+                }
+                mulv[j][k] = mul[col];
+            } else {
+                mulv[j][k] = 0.0f;
+            }
+            xv[j][k] = xi;
+            tmp[j]  += xi * xi;
+        }
+    }
+
+    __shared__ float s_sum[32];
+    const int warp_id = tid / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        tmp[j] = warp_reduce_sum(tmp[j]);
+    }
+    if (lane_id == 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s_sum[warp_id + 8*j] = tmp[j];
+        }
+    }
+    __syncthreads();
+    const float sum = warp_reduce_sum(s_sum[lane_id]);
+
+    const float mean  = sum / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+#pragma unroll
+    for (int k = 0; k < NS; ++k) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = tid + 256*j + 1024*k;
+            if (col < ncols) {
+                dst[col] = scale * xv[j][k] * mulv[j][k];
+            }
+        }
+    }
+}
+
+// rms_norm_f32_v1024 for one row (or nrows rows stride_row apart, not pre_add); false when ncols is outside
+// (1024, 8192] or GGML_CUDA_RMS_V1024=0
+template <bool pre_add>
+static bool rms_norm_f32_v1024_cuda(const float * x, const float * pre_b, float * pre_dst, const float * mul,
+                                    float * dst, const int ncols, const float eps, cudaStream_t stream,
+                                    const int nrows = 1, const int64_t stride_row = 0) {
+    static const bool on = !getenv("GGML_CUDA_RMS_V1024") || atoi(getenv("GGML_CUDA_RMS_V1024")) != 0;
+    if (!on || ncols <= 1024 || ncols > 8192) {
+        return false;
+    }
+    GGML_ASSERT(!pre_add || nrows == 1);
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params{dim3(nrows, 1, 1), dim3(256, 1, 1), 0, stream};
+    switch ((ncols + 1023) / 1024) {
+        case 2: ggml_cuda_kernel_launch(rms_norm_f32_v1024<2, pre_add>, lp, x, pre_b, pre_dst, mul, dst, ncols, eps, stride_row); return true;
+        case 3: ggml_cuda_kernel_launch(rms_norm_f32_v1024<3, pre_add>, lp, x, pre_b, pre_dst, mul, dst, ncols, eps, stride_row); return true;
+        case 4: ggml_cuda_kernel_launch(rms_norm_f32_v1024<4, pre_add>, lp, x, pre_b, pre_dst, mul, dst, ncols, eps, stride_row); return true;
+        case 5: ggml_cuda_kernel_launch(rms_norm_f32_v1024<5, pre_add>, lp, x, pre_b, pre_dst, mul, dst, ncols, eps, stride_row); return true;
+        case 6: ggml_cuda_kernel_launch(rms_norm_f32_v1024<6, pre_add>, lp, x, pre_b, pre_dst, mul, dst, ncols, eps, stride_row); return true;
+        case 7: ggml_cuda_kernel_launch(rms_norm_f32_v1024<7, pre_add>, lp, x, pre_b, pre_dst, mul, dst, ncols, eps, stride_row); return true;
+        case 8: ggml_cuda_kernel_launch(rms_norm_f32_v1024<8, pre_add>, lp, x, pre_b, pre_dst, mul, dst, ncols, eps, stride_row); return true;
+        default: return false;
+    }
+}
+
 static bool rms_norm_f32_plain_cuda(const float * pre_a, const float * pre_b, float * pre_dst, const float * mul,
         float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps,
         cudaStream_t stream) {
     if (ncols <= 1024 || ncols > 8192) {
         return false;
+    }
+    if (nrows == 1 && nchannels == 1 && nsamples == 1 &&
+        rms_norm_f32_v1024_cuda<true>(pre_a, pre_b, pre_dst, mul, dst, ncols, eps, stream)) {
+        return true;
     }
     const dim3 blocks_num(nrows, nchannels, nsamples);
     const dim3 block_dims(1024, 1, 1);
@@ -952,6 +1056,13 @@ static void rms_norm_mul_f32_cuda(const float *  x,
         return;
     }
     if (add == nullptr) {
+        // single row, plain 1-D weight (decode's norms of the residual): 256 threads, the same bits. Up to 24 rows
+        // (a gated visit's three controlled rows) take one 256-thread block a row, each row the same bits as alone.
+        if (nrows <= 24 && nchannels == 1 && nsamples == 1 &&
+            mul_ncols == (uint32_t) ncols && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
+            rms_norm_f32_v1024_cuda<false>(x, nullptr, nullptr, mul, dst, ncols, eps, stream, nrows, stride_row)) {
+            return;
+        }
         const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
         const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);
         const uint3 mul_nchannels_packed = init_fastdiv_values(mul_nchannels);

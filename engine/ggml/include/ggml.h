@@ -2803,6 +2803,9 @@ extern "C" {
         GGML_INK2_GLUE_CONV      = 7, // cur [C, T], past [3, C], kernel [4, C], dynamic? [4 h, T], state views...;
                                       // i0 = number of state views; f0 = output scale; result [C, T]
         GGML_INK2_GLUE_TABLE     = 8, // proj [d, ext], r [d, H, T], sink [H, T]; result [ext + 1, H, T]
+        GGML_INK2_GLUE_CLIP3     = 9, // three CLIPs in one launch (ggml_ink2_glue_clip3)
+        GGML_INK2_GLUE_SET_ROWS2 = 10, // the srcs of two ggml_set_rows nodes (rows F32, idx, cache F16) back to back;
+                                       // stores both into their caches; result: a dummy [1]
     };
 
     GGML_API struct ggml_tensor * ggml_ink2_glue(
@@ -2816,6 +2819,15 @@ extern "C" {
             int64_t               ne2,
             int32_t               i0,
             float                 f0);
+
+    // GGML_INK2_GLUE_CLIP of x[i], scale[i], tau[i] with threshold thr[i], i < 3, in one launch; result: the three
+    // outputs back to back in one F32 vector (x[0]'s elements first)
+    GGML_API struct ggml_tensor * ggml_ink2_glue_clip3(
+            struct ggml_context * ctx,
+            struct ggml_tensor ** x,
+            struct ggml_tensor ** scale,
+            struct ggml_tensor ** tau,
+            const float         * thr);
 
     // kq [n_kv, n_q, n_head] += table[h, idx[kv, q], q], in place; table [n_head, n_bins, n_q], idx I32 [n_kv, n_q]
     // (the Inkling-2 relative-position bias, gathered by distance inside the kernel)
@@ -2844,6 +2856,33 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor ** signs_in,
             int                   n_sets,
+            struct ggml_tensor  * B,
+            int                   a,
+            float                 scale);
+
+    // decode bridges, a producer and the input rotation of its consumer in one op (B, a, scale as ggml_ink2_rht):
+    // mode 1, x = gu [2 n, cnt]: [n, cnt, 2], slice 0 the soft-capped SwiGLU softcap(g, 4) * sigmoid(g) * softcap(u, 25)
+    // of each column's halves g, u and slice 1 ggml_ink2_rht(slice 0, signs_in, B, NULL, a, scale);
+    // mode 2, x [n, cnt], x2 [n, cnt]: [n, cnt], ggml_ink2_rht(sigmoid(x2) * x, signs_in, B, NULL, a, scale)
+    GGML_API struct ggml_tensor * ggml_ink2_rht_pro(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * x2,
+            struct ggml_tensor  * signs_in,
+            struct ggml_tensor  * B,
+            int                   a,
+            float                 scale,
+            int                   mode);
+
+    // n_sets (1..5) rotations under one B in one op: [n, cnt, n_sets], set z being
+    // ggml_ink2_rht(xs[z], out ? NULL : signs[z], B, out ? signs[z] : NULL, a, scale); xs [n, cnt] hold at most 3
+    // distinct tensors of one shape
+    GGML_API struct ggml_tensor * ggml_ink2_rht_sets(
+            struct ggml_context * ctx,
+            struct ggml_tensor ** xs,
+            struct ggml_tensor ** signs,
+            int                   n_sets,
+            bool                  out,
             struct ggml_tensor  * B,
             int                   a,
             float                 scale);

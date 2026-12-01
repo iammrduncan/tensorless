@@ -7555,9 +7555,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_INK2_GLUE:
             return true;
         case GGML_OP_INK2_RHT:
+            if (ggml_get_op_params_i32(op, 3) & 4) {
+                return ggml_cuda_ink2_rht_mixed_supported(op); // several sizes (inkling2_loop's rot_out_mixed)
+            }
             return op->src[1]->ne[0] % 4 == 0 &&
                    (2 * op->ne[0] + op->src[1]->ne[0] * op->src[1]->ne[0]) * sizeof(float) <= 48 * 1024;
         case GGML_OP_INK2_MUL_MAT:
+            if (ggml_get_op_params_i32(op, 4) > 0) {
+                return op->src[9]->ne[0] <= 10240; // several sets (inkling2_loop's mul_mat_multi)
+            }
             return op->src[4]->ne[0] <= 10240 && (op->src[5] == nullptr || op->src[5]->ne[1] <= 4096);
         case GGML_OP_TURBO_WHT:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&

@@ -20,6 +20,7 @@
 #include "ggml-inkling2.h"
 #include "ggml-cpp.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -668,38 +669,75 @@ struct llm_graph_input_ink2_rel : public llm_graph_input_i {
     }
 };
 
+// small decode ubatches with one sequence, one recurrent cell, no rollback snapshots and no cell to clear: build_rs's
+// gather (s_copy) maps the cell onto itself, so the conv history is the state row at the head and can be read in place
+static bool ink2_rs_identity(const llama_memory_recurrent_context * mr, const llama_ubatch & ub, const llama_cparams & cp) {
+    return ub.n_seqs == 1 && ub.n_tokens <= 8 && cp.n_rs_seq == 0 && mr->get_n_rs() == 1 && mr->get_rs_z() < 0 &&
+           mr->s_copy(0) == (int32_t) mr->get_head();
+}
+
+// the graph's choice between the gather and the in-place read: a graph is reused only while the choice still holds
+struct llm_graph_input_ink2_rsv : public llm_graph_input_i {
+    bool allowed = false;
+    bool in_place = false;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const auto * mctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
+        return in_place == (allowed && ink2_rs_identity(mctx->get_recr(), params.ubatch, params.cparams));
+    }
+};
+
 struct ink2_graph : public llm_graph_context {
     const ink2_weights & w;
     llm_graph_input_mem_hybrid_iswa * inp = nullptr;
     llm_graph_input_ink2_rel * rel = nullptr;
+    bool rs_in_place = false; // read the conv history as a view of the state row (all visits after the first)
     ggml_tensor * tau = nullptr;
     // decode glue: ubatches of <= 8 tokens (the small-N GEMV's range) with the weights on a GPU run the glue between
     // the matrix products as fused GGML_OP_INK2_GLUE kernels; prefill keeps the op chains, bitwise as before.
     // INK2_GLUE_OFF=1 keeps the chains everywhere.
-    // INK2_GLUE_MASK selects sub-ops for testing (bits: 1 clip, 2 mix, 4 control, 8 moe, 16 conv, 32 bias table)
+    // INK2_GLUE_MASK selects sub-ops for testing (bits: 1 clip, 2 mix, 4 control, 8 moe, 16 conv, 32 bias table,
+    // 64 one message mix per loop pass, 128 the three input controls of a gated visit in one launch pair, 256 one
+    // norm over the three controlled rows of a gated sliding-window visit, 512 the SwiGLU and the output gate each in
+    // one launch with the input rotation that follows it (ggml_ink2_rht_pro), 1024 the residual adds after the
+    // post-attention and post-MoE convolutions in the convolution kernel, and on one token the MoE slot sum too)
     bool glue = false;
     int glue_mask = 0;
     bool use(int bit) const { return glue && (glue_mask & bit); }
+    // one-token decode sibling bundles (INK2_GLUE_CLIP3X, INK2_GLUE_TABLE_SR2, INK2_GLUE_RHT_ROUTER);
+    // INK2_NO_BUNDLE=1 turns them off
+    bool bundle(int bit) const {
+        static const bool off = getenv("INK2_NO_BUNDLE") != nullptr;
+        return !off && n_tokens == 1 && use(bit);
+    }
     ggml_tensor * zero_sinks = nullptr;
 
     ink2_graph(const llama_model_inkling2_loop & model, const llm_graph_params & params) : llm_graph_context(params), w(*model.ink2) {
         static const bool glue_off = getenv("INK2_GLUE_OFF") != nullptr;
         const ggml_backend_buffer_t wbuf = w.layers[0].router->buffer;
         glue = !glue_off && n_tokens <= 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
-        static const int mask = getenv("INK2_GLUE_MASK") ? atoi(getenv("INK2_GLUE_MASK")) : 63;
+        static const int mask = getenv("INK2_GLUE_MASK") ? atoi(getenv("INK2_GLUE_MASK")) : 2047;
         glue_mask = mask;
         build(model);
+    }
+
+    // decode-sized ubatches (the small-N packed GEMV's range): rot makes the whole rotation one GGML_OP_INK2_RHT node
+    // (A is Sylvester, so At == A); prefill keeps the composition, bitwise as before.
+    // INK2_RHT_COMPOSE=1 forces the composition everywhere.
+    bool rot_fused() const {
+        static const bool compose = getenv("INK2_RHT_COMPOSE") != nullptr;
+        return !compose && n_tokens <= 8;
     }
 
     ggml_tensor * rot(ggml_tensor * x, ggml_tensor * signs, bool out) {
         const int64_t n = x->ne[0];
         const int64_t cnt = ggml_nelements(x) / n;
         const ink2_hadamard & h = w.had.at((int) n);
-        // decode-sized ubatches (the small-N packed GEMV's range): the whole rotation as one GGML_OP_INK2_RHT node
-        // (A is Sylvester, so At == A); prefill keeps the composition below, bitwise as before.
-        // INK2_RHT_COMPOSE=1 forces the composition everywhere.
-        static const bool compose = getenv("INK2_RHT_COMPOSE") != nullptr;
-        if (!compose && n_tokens <= 8) {
+        if (rot_fused()) {
             if (!ggml_is_contiguous(x)) x = ggml_cont(ctx0, x);
             x = ggml_reshape_2d(ctx0, x, n, cnt);
             return ggml_ink2_rht(ctx0, x, out ? nullptr : signs, out ? h.B : h.Bt, out ? signs : nullptr, h.a,
@@ -718,40 +756,202 @@ struct ink2_graph : public llm_graph_context {
         return z;
     }
 
-    // xr: x already rotated by L.signs_in (rot_multi), or null
-    ggml_tensor * linear(const ink2_lin & L, ggml_tensor * x, ggml_tensor * xr = nullptr) {
+    // xr: x already rotated by L.signs_in (rot_multi), or null; yr: the packed product already made (mul_mat_multi)
+    ggml_tensor * linear(const ink2_lin & L, ggml_tensor * x, ggml_tensor * xr = nullptr, ggml_tensor * yr = nullptr) {
         const int64_t T = ggml_nelements(x) / x->ne[0];
-        if (!xr) xr = rot(x, L.signs_in, false);
-        ggml_tensor * y = ggml_ink2_mul_mat(ctx0, L.codes, L.scales, L.table, nullptr, xr, nullptr, nullptr, L.fmt, L.m);
+        ggml_tensor * y = yr;
+        if (!y) {
+            if (!xr) xr = rot(x, L.signs_in, false);
+            y = ggml_ink2_mul_mat(ctx0, L.codes, L.scales, L.table, nullptr, xr, nullptr, nullptr, L.fmt, L.m);
+        }
         if (L.signs_out) y = rot(y, L.signs_out, true);
         return ggml_reshape_2d(ctx0, y, L.m, T);
     }
 
-    // decode-sized ubatches: the input rotations of the linears in L (all reading x) as one GGML_OP_INK2_RHT node;
-    // each slice equals rot(x, L[i]->signs_in, false). Empty when rot would not use the fused op.
-    std::vector<ggml_tensor *> rot_multi(ggml_tensor * x, const std::vector<const ink2_lin *> & L) {
+    // decode-sized ubatches: the input rotations of the linears in L (L[i] reading xs[i]; at most 3 distinct inputs)
+    // as one GGML_OP_INK2_RHT node; each slice equals rot(xs[i], L[i]->signs_in, false). Empty when rot would not use
+    // the fused op.
+    std::vector<ggml_tensor *> rot_multi(const std::vector<ggml_tensor *> & xs, const std::vector<const ink2_lin *> & L) {
         static const bool compose = getenv("INK2_RHT_COMPOSE") != nullptr || getenv("INK2_RHT_NO_MULTI") != nullptr;
-        const int64_t n = x->ne[0];
-        const int64_t cnt = ggml_nelements(x) / n;
-        if (compose || n_tokens > 8 || L.size() < 2 || L.size() > 5) {
+        const int64_t n = xs[0]->ne[0];
+        const int64_t cnt = ggml_nelements(xs[0]) / n;
+        if (compose || n_tokens > 8 || L.size() < 2 || L.size() > 5 || xs.size() != L.size()) {
             return {};
         }
         ggml_tensor * signs[5];
+        ggml_tensor * x2[5];
         for (size_t i = 0; i < L.size(); ++i) {
-            if (!L[i]->signs_in || ggml_nelements(L[i]->signs_in) != n) {
+            if (!L[i]->signs_in || ggml_nelements(L[i]->signs_in) != n || xs[i]->ne[0] != n ||
+                ggml_nelements(xs[i]) != n * cnt) {
                 return {};
             }
             signs[i] = L[i]->signs_in;
+            x2[i] = nullptr;
+            for (size_t j = 0; j < i; ++j) {
+                if (xs[j] == xs[i]) x2[i] = x2[j];
+            }
+            if (!x2[i]) {
+                ggml_tensor * x = xs[i];
+                if (!ggml_is_contiguous(x)) x = ggml_cont(ctx0, x);
+                x2[i] = ggml_reshape_2d(ctx0, x, n, cnt);
+            }
         }
         const ink2_hadamard & h = w.had.at((int) n);
-        if (!ggml_is_contiguous(x)) x = ggml_cont(ctx0, x);
-        x = ggml_reshape_2d(ctx0, x, n, cnt);
-        ggml_tensor * r = ggml_ink2_rht_multi(ctx0, x, signs, (int) L.size(), h.Bt, h.a, 1.0f / sqrtf((float) n));
+        ggml_tensor * r = ggml_ink2_rht_sets(ctx0, x2, signs, (int) L.size(), false, h.Bt, h.a, 1.0f / sqrtf((float) n));
         std::vector<ggml_tensor *> out;
         for (size_t i = 0; i < L.size(); ++i) {
             out.push_back(ggml_view_2d(ctx0, r, n, cnt, r->nb[1], i * r->nb[2]));
         }
         return out;
+    }
+
+    // linear() of two linears with output rotations of one size: decode-sized ubatches rotate both outputs in one
+    // GGML_OP_INK2_RHT node (each slice equals rot(y, signs_out, true))
+    void linear_pair(const ink2_lin & La, ggml_tensor * xa, ggml_tensor * xra, const ink2_lin & Lb, ggml_tensor * xb,
+                     ggml_tensor * xrb, ggml_tensor ** ya, ggml_tensor ** yb, ggml_tensor * yra = nullptr,
+                     ggml_tensor * yrb = nullptr) {
+        static const bool compose = getenv("INK2_RHT_COMPOSE") != nullptr || getenv("INK2_RHT_NO_MULTI") != nullptr;
+        if (compose || n_tokens > 8 || !La.signs_out || !Lb.signs_out || La.m != Lb.m ||
+            ggml_nelements(La.signs_out) != La.m || ggml_nelements(Lb.signs_out) != Lb.m) {
+            *ya = linear(La, xa, xra, yra);
+            *yb = linear(Lb, xb, xrb, yrb);
+            return;
+        }
+        const int64_t T = ggml_nelements(xa) / xa->ne[0];
+        if (!yra && !xra) xra = rot(xa, La.signs_in, false);
+        if (!yrb && !xrb) xrb = rot(xb, Lb.signs_in, false);
+        ggml_tensor * y[2] = {
+            yra ? yra : ggml_ink2_mul_mat(ctx0, La.codes, La.scales, La.table, nullptr, xra, nullptr, nullptr, La.fmt, La.m),
+            yrb ? yrb : ggml_ink2_mul_mat(ctx0, Lb.codes, Lb.scales, Lb.table, nullptr, xrb, nullptr, nullptr, Lb.fmt, Lb.m),
+        };
+        for (ggml_tensor *& t : y) {
+            if (!ggml_is_contiguous(t)) t = ggml_cont(ctx0, t);
+            t = ggml_reshape_2d(ctx0, t, La.m, T);
+        }
+        ggml_tensor * signs[2] = { La.signs_out, Lb.signs_out };
+        const ink2_hadamard & h = w.had.at((int) La.m);
+        ggml_tensor * r = ggml_ink2_rht_sets(ctx0, y, signs, 2, true, h.B, h.a, 1.0f / sqrtf((float) La.m));
+        *ya = ggml_view_2d(ctx0, r, La.m, T, r->nb[1], 0);
+        *yb = ggml_view_2d(ctx0, r, La.m, T, r->nb[1], r->nb[2]);
+    }
+
+    // decode (one token): the packed products of the linears in L, L[i] reading slice idx[i] of the rot_multi node
+    // behind xr, as one GGML_OP_INK2_MUL_MAT node with several sets (op params: 4 the set count, 5 + i the formats,
+    // 8 + i the rows, 11 the first slice; set i's codes, scales and table at src[3 i ..], x at src[9]; the CUDA backend
+    // runs them in one launch); ys[i] equals the product linear() makes. False (ys untouched) when the inputs are not
+    // rot_multi's slices or a format is outside the merged kernel.
+    bool mul_mat_multi(const std::vector<ggml_tensor *> & xr, const std::vector<int> & idx,
+                       const std::vector<const ink2_lin *> & L, ggml_tensor ** ys) {
+        static const bool off = getenv("INK2_MULTI_OFF") != nullptr;
+        const int n = (int) L.size();
+        if (off || !glue || n_tokens != 1 || n < 2 || n > 3 || xr.empty()) {
+            return false;
+        }
+        ggml_tensor * r = xr[idx[0]]->view_src;
+        if (!r || r->type != GGML_TYPE_F32 || r->ne[1] != 1 || r->ne[3] != 1 || !ggml_is_contiguous(r) ||
+            idx[0] + n > r->ne[2]) {
+            return false;
+        }
+        int32_t params[12] = { 0 };
+        int64_t total = 0;
+        for (int i = 0; i < n; ++i) {
+            const ggml_tensor * v = xr[idx[i]];
+            const int f = L[i]->fmt;
+            if (v->view_src != r || idx[i] != idx[0] + i || v->view_offs != (size_t) idx[i] * r->nb[2] ||
+                L[i]->m <= 0 || !(f == INK2_HT2 || f == INK2_HT3 || f == INK2_RTR4 || f == INK2_LM6 || f == INK2_LM8)) {
+                return false;
+            }
+            params[5 + i] = f;
+            params[8 + i] = (int32_t) L[i]->m;
+            total += L[i]->m;
+        }
+        ggml_tensor * y = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, total);
+        params[0] = L[0]->fmt;
+        params[1] = (int32_t) total;
+        params[2] = (int32_t) r->ne[0];
+        params[4] = n;
+        params[11] = idx[0];
+        memcpy(y->op_params, params, sizeof(params));
+        y->op = GGML_OP_INK2_MUL_MAT;
+        for (int i = 0; i < n; ++i) {
+            y->src[3 * i + 0] = L[i]->codes;
+            y->src[3 * i + 1] = L[i]->scales;
+            y->src[3 * i + 2] = L[i]->table;
+        }
+        y->src[9] = r;
+        size_t off_b = 0;
+        for (int i = 0; i < n; ++i) {
+            ys[i] = ggml_view_2d(ctx0, y, L[i]->m, 1, L[i]->m * sizeof(float), off_b);
+            off_b += L[i]->m * sizeof(float);
+        }
+        return true;
+    }
+
+    // decode (one token): the output rotations of the linears in L (ys[i] L[i]'s packed product, a slice of one of at
+    // most two mul_mat_multi nodes) as one GGML_OP_INK2_RHT node of several sizes (op param 3 bit 2; op params 2 the
+    // set count, 4 the columns, 5 + 2 i set i's a | B source << 12 | input source << 16 and 6 + 2 i its input offset in
+    // floats; set i's signs at src[i], the B factors at src[5..7], the inputs at src[8], src[9]; the CUDA backend runs
+    // them in one launch); out[i] equals linear(*L[i], .., ys[i]). False (out untouched) when a set is outside it.
+    bool rot_out_mixed(const std::vector<const ink2_lin *> & L, const std::vector<ggml_tensor *> & ys, ggml_tensor ** out) {
+        static const bool off = getenv("INK2_RHT_COMPOSE") != nullptr || getenv("INK2_RHT_NO_MULTI") != nullptr ||
+                                getenv("INK2_RHT_NO_MIXED") != nullptr;
+        const int n = (int) L.size();
+        if (off || !glue || n_tokens != 1 || n < 1 || n > 5 || (int) ys.size() != n) {
+            return false;
+        }
+        ggml_tensor * bases[2] = { nullptr, nullptr };
+        ggml_tensor * Bs[3] = { nullptr, nullptr, nullptr };
+        int32_t params[15] = { 0 };
+        int64_t total = 0;
+        for (int i = 0; i < n; ++i) {
+            const ggml_tensor * y = ys[i];
+            const int64_t m = L[i]->m;
+            if (!y || !L[i]->signs_out || ggml_nelements(L[i]->signs_out) != m || ggml_nelements(y) != m) {
+                return false;
+            }
+            ggml_tensor * base = y->view_src;
+            if (!base || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base) || !ggml_is_contiguous(y) ||
+                y->view_offs % 16 != 0) {
+                return false;
+            }
+            auto it = w.had.find((int) m);
+            if (it == w.had.end()) {
+                return false;
+            }
+            const ink2_hadamard & h = it->second;
+            const int64_t b = h.B->ne[0];
+            const bool shape_ok = (h.a == 256 && b == 12) || (h.a == 32 && b == 32) || (h.a == 32 && b == 12);
+            if (!shape_ok || h.a * b != m || h.B->type != GGML_TYPE_F32) {
+                return false;
+            }
+            int xi = 0;
+            while (xi < 2 && bases[xi] && bases[xi] != base) ++xi;
+            if (xi == 2) return false;
+            bases[xi] = base;
+            int bi = 0;
+            while (bi < 3 && Bs[bi] && Bs[bi] != h.B) ++bi;
+            if (bi == 3) return false;
+            Bs[bi] = h.B;
+            params[5 + 2 * i] = (int32_t) h.a | (bi << 12) | (xi << 16);
+            params[6 + 2 * i] = (int32_t) (y->view_offs / sizeof(float));
+            total += m;
+        }
+        params[2] = n;
+        params[3] = 1 | 2 | 4;
+        params[4] = 1;
+        ggml_tensor * r = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, total);
+        memcpy(r->op_params, params, sizeof(params));
+        r->op = GGML_OP_INK2_RHT;
+        for (int i = 0; i < n; ++i) r->src[i] = L[i]->signs_out;
+        for (int i = 0; i < 3; ++i) r->src[5 + i] = Bs[i];
+        r->src[8] = bases[0];
+        r->src[9] = bases[1];
+        size_t off_b = 0;
+        for (int i = 0; i < n; ++i) {
+            out[i] = ggml_view_2d(ctx0, r, L[i]->m, 1, L[i]->m * sizeof(float), off_b);
+            off_b += L[i]->m * sizeof(float);
+        }
+        return true;
     }
 
     ggml_tensor * norm_w(ggml_tensor * x, ggml_tensor * wt) {
@@ -817,8 +1017,9 @@ struct ink2_graph : public llm_graph_context {
     }
 
     // causal 4-tap convolution with residual; the last 3 inputs per channel live in the slot's recurrent state
+    // res: the block's residual stream, added to the result (ggml_add(res, conv))
     ggml_tensor * convolve(ggml_tensor * cur, ggml_tensor * kernel, ggml_tensor * dynamic, ggml_tensor * state,
-                           ggml_tensor * history, int64_t offset) {
+                           ggml_tensor * history, int64_t offset, ggml_tensor * res = nullptr) {
         const auto * mctx_recr = inp->mctx->get_recr();
         const int64_t d_conv = INK2_CONV - 1;
         const int64_t C = cur->ne[0];
@@ -847,9 +1048,30 @@ struct ink2_graph : public llm_graph_context {
                 v[4 + slot] = ggml_view_2d(ctx0, state, d_conv * C, n_seqs, state->nb[1],
                         ((size_t) slot * mem_size + kv_head) * row_size + offset * d_conv * ggml_element_size(state));
             }
-            ggml_tensor * out = ggml_ink2_glue(ctx0, GGML_INK2_GLUE_CONV, v, 4 + (int) n_written, GGML_TYPE_F32, C,
-                                               n_tokens, 1, (int32_t) n_written, out_scale);
-            return ggml_reshape_2d(ctx0, out, C, n_tokens);
+            int32_t flags = (int32_t) n_written;
+            // glue: the residual add in the same kernel (0x200), and on one token the MoE slot sum that feeds it
+            // (0x400): its srcs taken over, so the slot sum never goes to memory
+            if (res && use(1024) && ggml_is_contiguous(res) && res->ne[0] == C && ggml_nelements(res) == C * n_tokens) {
+                v[8] = res;
+                flags |= 0x200;
+            }
+            float ss_scale = 0.0f;
+            if (use(1024) && n_tokens == 1 && n_written <= 1 && !dynamic && cur->op == GGML_OP_INK2_GLUE &&
+                cur->op_params[0] == GGML_INK2_GLUE_SLOTSUM && cur->src[0]->ne[1] == 8 &&
+                ggml_is_contiguous(cur->src[0]) && cur->src[0]->ne[0] == C) {
+                memcpy(&ss_scale, &cur->op_params[2], sizeof(float));
+                v[0] = cur->src[0];
+                v[5] = cur->src[1];
+                v[6] = cur->src[2];
+                flags |= 0x400;
+            }
+            ggml_tensor * out = ggml_ink2_glue(ctx0, GGML_INK2_GLUE_CONV, v, (flags & 0x600) ? GGML_MAX_SRC :
+                                               4 + (int) n_written, GGML_TYPE_F32, C, n_tokens, 1, flags, out_scale);
+            if (flags & 0x400) {
+                memcpy(&out->op_params[3], &ss_scale, sizeof(float));
+            }
+            out = ggml_reshape_2d(ctx0, out, C, n_tokens);
+            return res && !(flags & 0x200) ? ggml_add(ctx0, res, out) : out;
         }
         for (int64_t slot = 0; slot < n_written; ++slot) {
             ggml_tensor * snap = ggml_view_3d(ctx0, x, d_conv, C, n_seqs, x->nb[1], x->nb[2], (x->ne[0] - d_conv - slot) * ggml_element_size(x));
@@ -872,7 +1094,47 @@ struct ink2_graph : public llm_graph_context {
                 out = ggml_add(ctx0, out, ggml_reshape_2d(ctx0, ggml_mul(ctx0, win, tap), C, n_tokens));
             }
         }
-        return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f / sqrtf((float) ((dynamic ? 2 : 1) * INK2_CONV + 1)));
+        out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f / sqrtf((float) ((dynamic ? 2 : 1) * INK2_CONV + 1)));
+        return res ? ggml_add(ctx0, res, out) : out;
+    }
+
+    // the K and V convolutions (channels at offsets ok and ov of the slot's state); glue on one-token decode: one
+    // GGML_INK2_GLUE_CONV pair node, each half equal to convolve()'s
+    void convolve_pair(ggml_tensor * ck, ggml_tensor * kk, ggml_tensor * dk, ggml_tensor * cv, ggml_tensor * kv,
+                       ggml_tensor * dv, ggml_tensor * state, ggml_tensor * history, int64_t ok, int64_t ov,
+                       ggml_tensor ** yk, ggml_tensor ** yv) {
+        const int64_t d_conv = INK2_CONV - 1;
+        const int64_t C = ck->ne[0];
+        const int64_t n_seqs = ubatch.n_seqs;
+        const int64_t K = cparams.n_rs_seq > 0 ? (int64_t) cparams.n_rs_seq + 1 : 1;
+        const int64_t n_written = std::min<int64_t>(ubatch.n_seq_tokens, K);
+        if (!(use(16) && n_seqs == 1 && n_written <= 1 && cv->ne[0] == C && (dk == nullptr) == (dv == nullptr) &&
+              ggml_is_contiguous(ck) && ggml_is_contiguous(cv) && state->type == GGML_TYPE_F32)) {
+            *yk = convolve(ck, kk, dk, state, history, ok);
+            *yv = convolve(cv, kv, dv, state, history, ov);
+            return;
+        }
+        const uint32_t kv_head = inp->mctx->get_recr()->get_head();
+        const size_t row_size = ggml_row_size(state->type, hparams.n_embd_r());
+        const float out_scale = 1.0f / sqrtf((float) ((dk ? 2 : 1) * INK2_CONV + 1));
+        ggml_tensor * v[GGML_MAX_SRC] = {};
+        ggml_tensor * cur[2] = { ck, cv }, * kern[2] = { kk, kv }, * dyn[2] = { dk, dv };
+        const int64_t off[2] = { ok, ov };
+        for (int z = 0; z < 2; ++z) {
+            v[5 * z + 0] = cur[z];
+            v[5 * z + 1] = ggml_view_3d(ctx0, history, d_conv, C, n_seqs, history->nb[1], history->nb[2],
+                                        off[z] * history->nb[1]);
+            v[5 * z + 2] = kern[z];
+            v[5 * z + 3] = dyn[z];
+            if (n_written > 0) {
+                v[5 * z + 4] = ggml_view_2d(ctx0, state, d_conv * C, n_seqs, state->nb[1],
+                        (size_t) kv_head * row_size + off[z] * d_conv * ggml_element_size(state));
+            }
+        }
+        ggml_tensor * out = ggml_ink2_glue(ctx0, GGML_INK2_GLUE_CONV, v, GGML_MAX_SRC, GGML_TYPE_F32, C, n_tokens, 2,
+                                           0x100 | (int32_t) n_written, out_scale);
+        *yk = ggml_view_2d(ctx0, out, C, n_tokens, out->nb[1], 0);
+        *yv = ggml_view_2d(ctx0, out, C, n_tokens, out->nb[1], out->nb[2]);
     }
 
     // (1 - tanh(forget)) * cur + tanh(gain) * message, gated on [norm(cur), norm(message)]
@@ -892,11 +1154,48 @@ struct ink2_graph : public llm_graph_context {
         return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
     }
 
+    // the three input controls of a gated visit as one CTL_DOWN and one CTL_BLEND node (control j on blockIdx.z, each
+    // the same chains as control()): cur is one row set shared by the three, or (sliced) the depth mix's slices 0-2;
+    // control j's message is slice msg0 + j of messages. Result [n_embd, T, 3]; nullptr when the shapes do not fit.
+    ggml_tensor * control3(ggml_tensor * cur, bool sliced, ggml_tensor * messages, int msg0, const ink2_gate * gt) {
+        if (!(use(4) && use(128)) || messages->op != GGML_OP_INK2_GLUE || n_tokens >= 8 || msg0 + 3 > 0xff ||
+            (sliced && cur->op != GGML_OP_INK2_GLUE) || cur->nb[0] != sizeof(float) || cur->ne[1] != n_tokens) {
+            return nullptr;
+        }
+        const int64_t R = gt[0].down->ne[1];
+        for (int j = 0; j < 3; ++j) {
+            if (gt[j].down->ne[1] != R || gt[j].gain->ne[0] != R || gt[j].forget->ne[0] != R) {
+                return nullptr;
+            }
+        }
+        const int64_t n_split = 16; // the CUDA kernel's split-K count, as in control()
+        const int32_t flags = 0x100 | (sliced ? 0x200 : 0) | msg0;
+        ggml_tensor * g = glue_op(GGML_INK2_GLUE_CTL_DOWN, {cur, messages, gt[0].down, gt[1].down, gt[2].down},
+                                  GGML_TYPE_F32, 2 * R * n_split + 2 * n_split, n_tokens, 3, flags);
+        return glue_op(GGML_INK2_GLUE_CTL_BLEND, {cur, messages, g, gt[0].gain, gt[1].gain, gt[2].gain, gt[0].forget,
+                       gt[1].forget, gt[2].forget}, GGML_TYPE_F32, n_embd, n_tokens, 3, flags);
+    }
+
     ggml_tensor * moe(const ink2_layer & L, ggml_tensor * x, int il) {
         const int64_t n_exp = L.router->ne[1];
         const int64_t n_used = hparams.n_expert_used(il);
         const int64_t n_ff = 1152;
-        ggml_tensor * logits = ggml_mul_mat(ctx0, L.router, x); // [n_exp, T]
+        static const bool compose = getenv("INK2_RHT_COMPOSE") != nullptr;
+        ggml_tensor * xr_bundled = nullptr;
+        ggml_tensor * logits;
+        const ink2_hadamard * hg = w.had.count((int) n_embd) ? &w.had.at((int) n_embd) : nullptr;
+        if (bundle(8) && !compose && hg && hg->a == 32 && hg->b == 72 && n_embd == 2304 && L.gu.signs &&
+            L.router->type == GGML_TYPE_F32 && ggml_is_contiguous(L.router) && L.router->ne[0] == n_embd &&
+            x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_nelements(x) == n_embd) {
+            // bundle: the gu input rotation and the router GEMV in one launch
+            ggml_tensor * rr = glue_op((ggml_ink2_glue_op) INK2_GLUE_RHT_ROUTER, {x, hg->Bt, L.gu.signs, L.router},
+                                       GGML_TYPE_F32, n_embd + n_exp, 1, 1, hg->a, 1.0f / sqrtf((float) n_embd));
+            const size_t es = ggml_element_size(rr);
+            xr_bundled = ggml_view_3d(ctx0, rr, n_embd, 1, n_tokens, n_embd * es, n_embd * es, 0);
+            logits = ggml_view_2d(ctx0, rr, n_exp, n_tokens, n_exp * es, n_embd * es);
+        } else {
+            logits = ggml_mul_mat(ctx0, L.router, x); // [n_exp, T]
+        }
         if (use(8)) {
             // top-k, SwiGLU and the weighted slot sum fused; each side's slabs fill one output between them
             ggml_tensor * ids = glue_op(GGML_INK2_GLUE_TOPK, {logits, L.router_bias}, GGML_TYPE_I32, n_used, n_tokens, 1,
@@ -910,10 +1209,22 @@ struct ink2_graph : public llm_graph_context {
                 return acc;
             };
             ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens);
-            ggml_tensor * xr = ggml_reshape_3d(ctx0, rot(x, L.gu.signs, false), n_embd, 1, n_tokens);
+            ggml_tensor * xr = xr_bundled ? xr_bundled : ggml_reshape_3d(ctx0, rot(x, L.gu.signs, false), n_embd, 1, n_tokens);
             ggml_tensor * gu = side(L.gu, x3, xr, 2 * n_ff);
-            ggml_tensor * act = glue_op(GGML_INK2_GLUE_SWIGLU, {gu}, GGML_TYPE_F32, n_ff, n_used, n_tokens);
-            ggml_tensor * actr = ggml_reshape_3d(ctx0, rot(act, L.dn.signs, false), n_ff, n_used, n_tokens);
+            ggml_tensor * act = nullptr, * actr = nullptr;
+            const ink2_hadamard & hf = w.had.at((int) n_ff);
+            const bool dn_rot = std::any_of(L.dn.slabs.begin(), L.dn.slabs.end(),
+                                            [](const ink2_slab & sl) { return sl.fmt != INK2_NVFP4; });
+            if (use(512) && dn_rot && rot_fused() && hf.a == 16 && hf.b == 72 && ggml_is_contiguous(gu)) {
+                // the SwiGLU and the trellis experts' input rotation of it in one launch: [n_ff, n_used * T, 2]
+                ggml_tensor * sr = ggml_ink2_rht_pro(ctx0, gu, nullptr, L.dn.signs, hf.Bt, hf.a,
+                                                     1.0f / sqrtf((float) n_ff), 1);
+                act  = ggml_view_3d(ctx0, sr, n_ff, n_used, n_tokens, sr->nb[1], n_used * sr->nb[1], 0);
+                actr = ggml_view_3d(ctx0, sr, n_ff, n_used, n_tokens, sr->nb[1], n_used * sr->nb[1], sr->nb[2]);
+            } else {
+                act = glue_op(GGML_INK2_GLUE_SWIGLU, {gu}, GGML_TYPE_F32, n_ff, n_used, n_tokens);
+                actr = ggml_reshape_3d(ctx0, rot(act, L.dn.signs, false), n_ff, n_used, n_tokens);
+            }
             ggml_tensor * dn = side(L.dn, act, actr, n_embd);
             return glue_op(GGML_INK2_GLUE_SLOTSUM, {dn, logits, ids}, GGML_TYPE_F32, n_embd, n_tokens, 1, 0,
                            hparams.expert_weights_scale);
@@ -958,15 +1269,43 @@ struct ink2_graph : public llm_graph_context {
     }
 
     // softmax(q k / sqrt(d) + bias + mask) with a per-token sink, q rows in chunks on the full-attention slots
-    ggml_tensor * attention(int il, ggml_tensor * Q, ggml_tensor * Kc, ggml_tensor * Vc, ggml_tensor * table) {
+    // table null: tsr holds the bias table's srcs (proj, r, sink) and the table is made here, beside the K/V cache
+    // stores in one INK2_GLUE_TABLE_SR2 node when they qualify
+    ggml_tensor * attention(int il, ggml_tensor * Q, ggml_tensor * Kc, ggml_tensor * Vc, ggml_tensor * table,
+                            ggml_tensor * const * tsr = nullptr) {
         const bool is_swa = hparams.is_swa(il);
         auto * ia = inp->get_attn();
         const auto * mctx_cur = is_swa ? ia->mctx->get_swa() : ia->mctx->get_base();
         ggml_build_forward_expand(gf, Q);
         ggml_build_forward_expand(gf, Kc);
         ggml_build_forward_expand(gf, Vc);
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kc, is_swa ? ia->get_k_idxs_swa() : ia->get_k_idxs(), il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vc, is_swa ? ia->get_v_idxs_swa() : ia->get_v_idxs(), il));
+        ggml_tensor * sk = mctx_cur->cpy_k(ctx0, Kc, is_swa ? ia->get_k_idxs_swa() : ia->get_k_idxs(), il);
+        ggml_tensor * sv = mctx_cur->cpy_v(ctx0, Vc, is_swa ? ia->get_v_idxs_swa() : ia->get_v_idxs(), il);
+        auto store_ok = [](const ggml_tensor * s) {
+            return s->op == GGML_OP_SET_ROWS && s->type == GGML_TYPE_F16 && s->src[0]->type == GGML_TYPE_F32 &&
+                   s->src[0]->ne[2] == 1 && s->src[0]->ne[3] == 1 && s->src[2]->ne[2] == 1 && s->src[2]->ne[3] == 1 &&
+                   s->src[1]->ne[1] == 1 && s->src[1]->ne[2] == 1;
+        };
+        if (use(16) && store_ok(sk) && store_ok(sv)) {
+            if (!table && tsr) {
+                // bundle: the bias table and the K and V cache stores in one launch
+                table = glue_op((ggml_ink2_glue_op) INK2_GLUE_TABLE_SR2,
+                        {tsr[0], tsr[1], tsr[2], sk->src[0], sk->src[1], sk->src[2], sv->src[0], sv->src[1], sv->src[2]},
+                        GGML_TYPE_F32, tsr[0]->ne[1] + 1, tsr[1]->ne[1], tsr[1]->ne[2]);
+                ggml_build_forward_expand(gf, table);
+            } else {
+                // glue: the K and V cache stores in one node (the set_rows nodes themselves stay out of the graph)
+                ggml_build_forward_expand(gf, glue_op(GGML_INK2_GLUE_SET_ROWS2,
+                        {sk->src[0], sk->src[1], sk->src[2], sv->src[0], sv->src[1], sv->src[2]}, GGML_TYPE_F32, 1, 1, 1));
+            }
+        } else {
+            ggml_build_forward_expand(gf, sk);
+            ggml_build_forward_expand(gf, sv);
+        }
+        if (!table) {
+            table = glue_op(GGML_INK2_GLUE_TABLE, {tsr[0], tsr[1], tsr[2]}, GGML_TYPE_F32, tsr[0]->ne[1] + 1,
+                            tsr[1]->ne[1], tsr[1]->ne[2]);
+        }
         ggml_tensor * mask = is_swa ? ia->get_kq_mask_swa() : ia->get_kq_mask();
         ggml_tensor * k = mctx_cur->get_k(ctx0, il);
         ggml_tensor * v = mctx_cur->get_v(ctx0, il);
@@ -1019,7 +1358,9 @@ struct ink2_graph : public llm_graph_context {
         return out; // [d*n_head, T]
     }
 
-    ggml_tensor * layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks, ggml_tensor * messages) {
+    // messages: the visit's 4 message rows at slices msg0 .. msg0 + 3 of messages ([n_embd, T, *] in glue form)
+    ggml_tensor * layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks, ggml_tensor * messages,
+                        int msg0 = 0) {
         const ink2_layer & L = w.layers[ip];
         const bool is_swa = L.swa;
         const int64_t n_head = hparams.n_head(il), n_head_kv = hparams.n_head_kv(il), d = hparams.n_embd_head_k(il);
@@ -1027,24 +1368,47 @@ struct ink2_graph : public llm_graph_context {
         const ink2_gate * gates = messages ? L.gates : nullptr;
 
         auto message = [&](int c) {
-            return view_q(messages, c);
+            return view_q(messages, msg0 + c);
         };
 
         ggml_tensor * state   = inp->mctx->get_recr()->get_r_l(il);
-        ggml_tensor * history = build_rs(inp->get_recr(), state, hparams.n_embd_r(), ubatch.n_seqs);
-        history = ggml_reshape_3d(ctx0, history, INK2_CONV - 1, INK2_CONV_CH, ubatch.n_seqs);
+        ggml_tensor * history = nullptr;
+        if (rs_in_place && il > 0 && state->type == GGML_TYPE_F32) {
+            // the identity gather's row, read in place: each conv thread loads its 3 taps before it stores the new
+            // ones, and the visit's convs use disjoint channels (the first visit keeps build_rs, so s_copy stays an
+            // input of the graph)
+            const size_t row_size = ggml_row_size(state->type, hparams.n_embd_r());
+            history = ggml_view_3d(ctx0, state, INK2_CONV - 1, INK2_CONV_CH, 1, (INK2_CONV - 1) * ggml_element_size(state),
+                                   row_size, (size_t) inp->mctx->get_recr()->get_head() * row_size);
+        } else {
+            history = build_rs(inp->get_recr(), state, hparams.n_embd_r(), ubatch.n_seqs);
+            history = ggml_reshape_3d(ctx0, history, INK2_CONV - 1, INK2_CONV_CH, ubatch.n_seqs);
+        }
 
         ggml_tensor * inpSA = cur;
         ggml_tensor * in[3] = {cur, cur, cur};
+        ggml_tensor * mixed = nullptr;
         if (L.attn_res_query) {
-            ggml_tensor * mixed = mix(blocks, cur, L.attn_res_query);
+            mixed = mix(blocks, cur, L.attn_res_query);
             for (int j = 0; j < 3; ++j) in[j] = view_q(mixed, is_swa ? 0 : j);
         }
+        ggml_tensor * ctl3 = nullptr; // [n_embd, T, 3]: the three controlled rows of a batched gated visit
         if (gates) {
-            for (int j = 0; j < 3; ++j) in[j] = control(in[j], message(j), gates[j]);
+            ctl3 = mixed && !is_swa ? control3(mixed, true, messages, msg0, gates)
+                                    : control3(mixed && is_swa ? view_q(mixed, 0) : cur, false, messages, msg0, gates);
+            for (int j = 0; j < 3; ++j) {
+                in[j] = ctl3 ? ggml_view_2d(ctx0, ctl3, n_embd, n_tokens, ctl3->nb[1], j * ctl3->nb[2])
+                             : control(in[j], message(j), gates[j]);
+            }
         }
         if (is_swa) {
-            if (gates) {
+            if (gates && ctl3 && use(256)) {
+                // one fused RMS_NORM->MUL over the 3 T rows: each row the same per-row kernel as a 1-row call
+                ggml_tensor * nr = norm_w(ggml_reshape_2d(ctx0, ctl3, n_embd, 3 * n_tokens), L.attn_norm);
+                for (int j = 0; j < 3; ++j) {
+                    in[j] = ggml_view_2d(ctx0, nr, n_embd, n_tokens, nr->nb[1], j * n_tokens * nr->nb[1]);
+                }
+            } else if (gates) {
                 for (int j = 0; j < 3; ++j) in[j] = norm_w(in[j], L.attn_norm);
             } else {
                 in[0] = norm_w(in[0], L.attn_norm);
@@ -1056,24 +1420,76 @@ struct ink2_graph : public llm_graph_context {
             in[2] = norm_w(in[2], L.v_norm);
         }
 
-        // q, rel and og read in[0] (k and v too when they share it): their input rotations in one node
-        const bool kv_shared = in[1] == in[0] && in[2] == in[0];
-        std::vector<ggml_tensor *> xr = kv_shared ? rot_multi(in[0], {&L.q, &L.rel, &L.og, &L.k, &L.v})
-                                                  : rot_multi(in[0], {&L.q, &L.rel, &L.og});
+        // q, rel, og (in[0]), k (in[1]) and v (in[2]): their input rotations in one node
+        std::vector<ggml_tensor *> xr = rot_multi({in[0], in[0], in[0], in[1], in[2]}, {&L.q, &L.rel, &L.og, &L.k, &L.v});
         auto xr_at = [&](size_t i) { return i < xr.size() ? xr[i] : nullptr; };
-        ggml_tensor * Q = linear(L.q, in[0], xr_at(0));
-        ggml_tensor * Kc = convolve(linear(L.k, in[1], xr_at(3)), L.k_conv, is_swa ? nullptr : ggml_mul_mat(ctx0, L.k_conv_proj, in[1]), state, history, 0);
-        ggml_tensor * Vc = convolve(linear(L.v, in[2], xr_at(4)), L.v_conv, is_swa ? nullptr : ggml_mul_mat(ctx0, L.v_conv_proj, in[2]), state, history, n_kvc);
-        ggml_tensor * R = linear(L.rel, in[0], xr_at(1));
+        // decode: the q, rel and og products in one launch, and k and v in another
+        ggml_tensor * yq[3] = { nullptr, nullptr, nullptr }, * ykv[2] = { nullptr, nullptr };
+        mul_mat_multi(xr, {0, 1, 2}, {&L.q, &L.rel, &L.og}, yq);
+        mul_mat_multi(xr, {3, 4}, {&L.k, &L.v}, ykv);
+        // decode: the q, rel, og, k and v output rotations in one launch
+        ggml_tensor * yo[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+        const bool rmixed = rot_out_mixed({&L.q, &L.rel, &L.og, &L.k, &L.v}, {yq[0], yq[1], yq[2], ykv[0], ykv[1]}, yo);
+        ggml_tensor * Q = rmixed ? yo[0] : linear(L.q, in[0], xr_at(0), yq[0]);
+        ggml_tensor * Kl, * Vl;
+        if (rmixed) {
+            Kl = yo[3];
+            Vl = yo[4];
+        } else {
+            linear_pair(L.k, in[1], xr_at(3), L.v, in[2], xr_at(4), &Kl, &Vl, ykv[0], ykv[1]);
+        }
+        ggml_tensor * Kc, * Vc;
+        convolve_pair(Kl, L.k_conv, is_swa ? nullptr : ggml_mul_mat(ctx0, L.k_conv_proj, in[1]),
+                      Vl, L.v_conv, is_swa ? nullptr : ggml_mul_mat(ctx0, L.v_conv_proj, in[2]), state, history, 0,
+                      n_kvc, &Kc, &Vc);
+        ggml_tensor * R = rmixed ? yo[1] : linear(L.rel, in[0], xr_at(1), yq[1]);
         cb(Kc, "Kconv", il);
 
         const float qk_clip = 22.627416997969522f;
         ggml_tensor * tau_clip = use(1) && !is_swa ? tau : nullptr; // glue: tau inside the clip kernel
-        Q  = clip(ggml_reshape_3d(ctx0, Q, d, n_head, n_tokens), L.q_scale, qk_clip, tau_clip);
-        Kc = clip(ggml_reshape_3d(ctx0, Kc, d, n_head_kv, n_tokens), nullptr, qk_clip);
-        Vc = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vc, d, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
         const int64_t d_rel = L.rel_proj->ne[0];
-        R  = clip(ggml_reshape_3d(ctx0, R, d_rel, n_head, n_tokens), L.rel_scale, 8.0f, tau_clip);
+        Q  = ggml_reshape_3d(ctx0, Q, d, n_head, n_tokens);
+        Kc = ggml_reshape_3d(ctx0, Kc, d, n_head_kv, n_tokens);
+        R  = ggml_reshape_3d(ctx0, R, d_rel, n_head, n_tokens);
+        ggml_tensor * sinks = nullptr;
+        const bool clip3x = bundle(1) && L.sink->type == GGML_TYPE_F32 && ggml_is_contiguous(L.sink) &&
+                            in[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(in[0]) && ggml_is_contiguous(Vc) &&
+                            L.sink->ne[0] == in[0]->ne[0] && in[0]->ne[0] % 2 == 0 && ggml_nelements(in[0]) == in[0]->ne[0];
+        if (clip3x) {
+            // bundle: the q, k and rel clips, the V rms_norm and the sink GEMV in one launch
+            ggml_tensor * V3 = ggml_reshape_3d(ctx0, Vc, d, n_head_kv, n_tokens);
+            const int64_t nq = ggml_nelements(Q), nk = ggml_nelements(Kc), nr = ggml_nelements(R), nv = ggml_nelements(V3);
+            const int64_t ns = L.sink->ne[1];
+            ggml_tensor * c3 = glue_op((ggml_ink2_glue_op) INK2_GLUE_CLIP3X,
+                    {Q, L.q_scale, tau_clip, Kc, R, L.rel_scale, V3, L.sink, in[0]}, GGML_TYPE_F32, nq + nk + nr + nv + ns, 1, 1);
+            const float pf[4] = { qk_clip, qk_clip, 8.0f, hparams.f_norm_rms_eps };
+            memcpy(&c3->op_params[3], pf, sizeof(pf));
+            const size_t es = ggml_element_size(c3);
+            Q     = ggml_view_3d(ctx0, c3, d, n_head, n_tokens, d * es, d * n_head * es, 0);
+            Kc    = ggml_view_3d(ctx0, c3, d, n_head_kv, n_tokens, d * es, d * n_head_kv * es, nq * es);
+            R     = ggml_view_3d(ctx0, c3, d_rel, n_head, n_tokens, d_rel * es, d_rel * n_head * es, (nq + nk) * es);
+            Vc    = ggml_view_3d(ctx0, c3, d, n_head_kv, n_tokens, d * es, d * n_head_kv * es, (nq + nk + nr) * es);
+            sinks = ggml_view_2d(ctx0, c3, ns, n_tokens, ns * es, (nq + nk + nr + nv) * es);
+        } else if (use(1)) {
+            // the q, k and rel clips in one launch
+            ggml_tensor * cx[3] = { Q, Kc, R };
+            ggml_tensor * cs[3] = { L.q_scale, nullptr, L.rel_scale };
+            ggml_tensor * ct[3] = { tau_clip, nullptr, tau_clip };
+            const float thr[3] = { qk_clip, qk_clip, 8.0f };
+            ggml_tensor * c3 = ggml_ink2_glue_clip3(ctx0, cx, cs, ct, thr);
+            const size_t es = ggml_element_size(c3);
+            const int64_t nq = ggml_nelements(Q), nk = ggml_nelements(Kc);
+            Q  = ggml_view_3d(ctx0, c3, d, n_head, n_tokens, d * es, d * n_head * es, 0);
+            Kc = ggml_view_3d(ctx0, c3, d, n_head_kv, n_tokens, d * es, d * n_head_kv * es, nq * es);
+            R  = ggml_view_3d(ctx0, c3, d_rel, n_head, n_tokens, d_rel * es, d_rel * n_head * es, (nq + nk) * es);
+        } else {
+            Q  = clip(Q, L.q_scale, qk_clip, tau_clip);
+            Kc = clip(Kc, nullptr, qk_clip);
+            R  = clip(R, L.rel_scale, 8.0f, tau_clip);
+        }
+        if (!clip3x) {
+            Vc = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vc, d, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+        }
         if (!is_swa && !use(1)) {
             Q = ggml_mul(ctx0, Q, tau);
             R = ggml_mul(ctx0, R, tau);
@@ -1081,9 +1497,14 @@ struct ink2_graph : public llm_graph_context {
 
         // bias table [extent + 1, n_head, T] (row `extent` is zero), minus the sink logit; the dense path reads it
         // as [n_head, extent + 1, T]
-        ggml_tensor * sinks = ggml_mul_mat(ctx0, L.sink, in[0]); // [n_head, T]
-        ggml_tensor * table;
-        if (use(32) && cparams.flash_attn) {
+        if (!sinks) {
+            sinks = ggml_mul_mat(ctx0, L.sink, in[0]); // [n_head, T]
+        }
+        ggml_tensor * table = nullptr;
+        ggml_tensor * tsr[3] = { L.rel_proj, R, sinks };
+        if (bundle(32) && use(16) && cparams.flash_attn) {
+            // made in attention(), beside the K/V cache stores
+        } else if (use(32) && cparams.flash_attn) {
             table = glue_op(GGML_INK2_GLUE_TABLE, {L.rel_proj, R, sinks}, GGML_TYPE_F32, L.rel_proj->ne[1] + 1, n_head,
                             n_tokens);
         } else {
@@ -1097,19 +1518,32 @@ struct ink2_graph : public llm_graph_context {
         cb(Q, "Qcur", il);
         cb(Kc, "Kcur", il);
         cb(Vc, "Vcur", il);
-        cur = attention(il, Q, Kc, Vc, table);
+        cur = attention(il, Q, Kc, Vc, table, tsr);
         cb(cur, "attn_raw", il);
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, linear(L.og, in[0], xr_at(2))));
-        cb(cur, "attn_gated", il);
-        cur = linear(L.o, cur);
+        {
+            ggml_tensor * og = rmixed ? yo[2] : linear(L.og, in[0], xr_at(2), yq[2]);
+            const ink2_hadamard & ho = w.had.at((int) cur->ne[0]);
+            if (use(512) && rot_fused() && ho.a == 256 && ho.b == 12 && ggml_are_same_shape(cur, og) &&
+                ggml_is_contiguous(og)) {
+                // the output gate and o's input rotation of the gated rows in one launch
+                if (!ggml_is_contiguous(cur)) cur = ggml_cont(ctx0, cur);
+                ggml_tensor * xr = ggml_ink2_rht_pro(ctx0, cur, og, L.o.signs_in, ho.Bt, ho.a,
+                                                     1.0f / sqrtf((float) cur->ne[0]), 2);
+                cb(xr, "attn_gated_rot", il);
+                cur = linear(L.o, cur, xr);
+            } else {
+                cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, og));
+                cb(cur, "attn_gated", il);
+                cur = linear(L.o, cur);
+            }
+        }
         cb(cur, "attn_o", il);
-        cur = convolve(cur, L.post_attn_conv, nullptr, state, history, 2 * n_kvc);
+        const bool block_start = ip % INK2_BLOCK == 0;
+        cur = convolve(cur, L.post_attn_conv, nullptr, state, history, 2 * n_kvc, block_start ? nullptr : inpSA);
         cb(cur, "attn_conv", il);
 
-        if (ip % INK2_BLOCK == 0) {
+        if (block_start) {
             blocks.push_back(inpSA);
-        } else {
-            cur = ggml_add(ctx0, inpSA, cur);
         }
         ggml_tensor * ffn_inp = cur;
 
@@ -1119,8 +1553,7 @@ struct ink2_graph : public llm_graph_context {
         cb(cur, "moe_in", il);
         cur = moe(L, cur, il);
         cb(cur, "moe_out", il);
-        cur = convolve(cur, L.post_ffn_conv, nullptr, state, history, 2 * n_kvc + n_embd);
-        cur = ggml_add(ctx0, ffn_inp, cur);
+        cur = convolve(cur, L.post_ffn_conv, nullptr, state, history, 2 * n_kvc + n_embd, ffn_inp);
         cb(cur, "l_out", il);
         return cur;
     }
@@ -1142,6 +1575,13 @@ struct ink2_graph : public llm_graph_context {
             r->ext_full = (int32_t) w.layers[5].rel_proj->ne[1];
             r->ext_swa  = (int32_t) w.layers[0].rel_proj->ne[1];
             rel = (llm_graph_input_ink2_rel *) res->add_input(std::move(r));
+
+            static const bool rs_gather = getenv("INK2_RS_GATHER") != nullptr; // keep build_rs's gather everywhere
+            auto v = std::make_unique<llm_graph_input_ink2_rsv>();
+            v->allowed  = use(16) && !rs_gather;
+            v->in_place = v->allowed && ink2_rs_identity(mctx_cur->get_recr(), ubatch, cparams);
+            rs_in_place = v->in_place;
+            res->add_input(std::move(v));
         }
         ggml_tensor * inp_pos = build_inp_pos();
         ggml_tensor * inp_out_ids = build_inp_out_ids();
@@ -1168,15 +1608,35 @@ struct ink2_graph : public llm_graph_context {
                 cur = prelude;
                 blocks = prelude_blocks;
             }
+            // glue: the bank and bank_out are fixed for the pass, so one GLUE_MIX node mixes all its layers' 4-query
+            // message groups (i0 = 4: each group's sums exactly those of its own call) -> [n_embd, T, 4 n_layers]
+            ggml_tensor * pass_msgs = nullptr;
+            const int64_t n_core = INK2_CORE_END - INK2_CORE_START;
+            if (pass > 0 && use(2) && use(64) && bank.size() + 1 <= GGML_MAX_SRC - 2 &&
+                w.msg_query->ne[1] == 4 && w.msg_query->ne[2] >= n_core && ggml_is_contiguous(w.msg_query)) {
+                ggml_tensor * v[GGML_MAX_SRC] = {};
+                int n = 0;
+                v[n++] = ggml_view_2d(ctx0, w.msg_query, n_embd, 4 * n_core, w.msg_query->nb[1], 0);
+                for (ggml_tensor * b : bank) v[n++] = b;
+                v[n++] = bank_out;
+                pass_msgs = ggml_ink2_glue(ctx0, GGML_INK2_GLUE_MIX, v, n, GGML_TYPE_F32, n_embd, n_tokens, 4 * n_core,
+                                           4, 0.0f);
+            }
             for (int ip = INK2_CORE_START; ip < INK2_CORE_END; ++ip) {
                 const int il = pass == 0 ? ip : INK2_N_PHYS + (pass - 1) * (INK2_CORE_END - INK2_CORE_START) + (ip - INK2_CORE_START);
                 ggml_tensor * messages = nullptr;
+                int msg0 = 0;
                 if (pass > 0) {
                     const int li = ip - INK2_CORE_START;
-                    ggml_tensor * q = ggml_view_2d(ctx0, w.msg_query, n_embd, 4, w.msg_query->nb[1], li * w.msg_query->nb[2]);
-                    messages = mix(bank, bank_out, use(2) ? q : ggml_cont(ctx0, q)); // [n_embd, 4, T]
+                    if (pass_msgs) {
+                        messages = pass_msgs;
+                        msg0 = 4 * li;
+                    } else {
+                        ggml_tensor * q = ggml_view_2d(ctx0, w.msg_query, n_embd, 4, w.msg_query->nb[1], li * w.msg_query->nb[2]);
+                        messages = mix(bank, bank_out, use(2) ? q : ggml_cont(ctx0, q)); // [n_embd, 4, T]
+                    }
                 }
-                cur = layer(il, ip, cur, blocks, messages);
+                cur = layer(il, ip, cur, blocks, messages, msg0);
             }
         }
         for (int il = INK2_CORE_END; il < INK2_N_PHYS; ++il) {
