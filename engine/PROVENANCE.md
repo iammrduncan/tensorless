@@ -1,13 +1,13 @@
-# Engine provenance: engine-v0.4.1
+# Engine provenance: engine-v0.4.2
 
-This directory is the tensorless engine at release **engine-v0.4.1**: a fork of llama.cpp for the NVIDIA Tesla P100 (sm_60). Its kernels were developed and hill-climbed in automated campaigns; this release adds faster prompt processing for North-Mini-Code-1.0, the work of a prefill hill climb run on this repository's engine, to engine-v0.4.0.
+This directory is the tensorless engine at release **engine-v0.4.2**: a fork of llama.cpp for the NVIDIA Tesla P100 (sm_60). Its kernels were developed and hill-climbed in automated campaigns; this release adds faster decode for Inkling-2-Mini (and a bitwise-equivalent 256-thread RMS norm for small decode batches), the work of a decode hill climb run on this repository's engine, to engine-v0.4.1.
 
 | Item | Value |
 |---|---|
 | Upstream base | [JakeATX/llamAmpere](https://github.com/JakeATX/llamAmpere) `2cb16936b5d081a92f1d0369954561efb6d1e2c7` (MIT), itself a fork of [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant) and [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) |
-| Hill-climb commit | `1bfd3d6b54dbb8c0a59c97ee6f5b5db2e9db696c` (tree `44809b93`), champion 7 of the North-Mini-Code prefill hill climb, on engine-v0.3.0's tree with one fix (`6ca26460`) |
-| Previous release | engine-v0.4.0 (tensorless commit `675a12b6507821531fc532aac7ac16c13fe57e40`; its goal-campaign commit was `3e343003`, engine tree `28aeb14d`) |
-| Files changed from engine-v0.4.0 | 7, none new, and this file |
+| Hill-climb commit | `cef3e6020f8279f6ee3b918a228bc1a57b11a00e` (engine tree `ee55cdf9`), champion 19 of the Inkling-2-Mini decode hill climb, on engine-v0.4.0's import (`2de2132a`) |
+| Previous release | engine-v0.4.1 (tensorless commit `8a0a93ce`, hill-climb commit `1bfd3d6b`, tree `44809b93`) |
+| Files changed from engine-v0.4.1 | 13 source files (2 new: `fattn-ibias-dec.cu`, `fattn-ibias-dec.cuh`), and this file |
 
 ## What this fork adds
 
@@ -26,7 +26,24 @@ The PN kernels are the result of two automated hill climbs, each holding the mod
 - **Decode** (engine-v0.1.0): 131 judged attempts, 28 confirmed improvements, PN3M19 decode on one P100 from 7.74 to about 30 tok/s at short context.
 - **Prefill** (engine-v0.2.0): 369 attempts, 26 promoted improvements, PN3M19 prefill on one P100 from 121.4 to 200.1 tok/s on a cold prompt of about 4,100 tokens, with the decode held within 1% of its starting point.
 
-## New in engine-v0.4.1: North-Mini-Code-1.0 prefill
+## New in engine-v0.4.2: Inkling-2-Mini decode
+
+The result of an automated decode hill climb on Thinking Machines' Inkling-2-Mini in LookAtMyQuant's 12.8 GB pack, on one P100, which started from engine-v0.4.0's import (`2de2132a`). Its judge measured streamed greedy decode after a 512- and a 32,000-token prompt (the geometric mean of the two medians) and held cold 4,096-token prefill within 2% per step / 3% total, peak card memory at most 15,800 MiB at 32K context, and the output against the pack's own float32 reference (prefill mean KL at most 0.001 nat, top-1 agreement at least 98.5%, at least 3 of 4 greedy chat replies matching, decode KL at most 0.001 nat, no NaN/Inf logits).
+
+- **The climb:** 102 submissions, 18 confirmed improvements, decode from 26.95 to 47.33 tok/s (+76.66%, the product of the confirmed gains; 28.55 to 49.98 tok/s after 512 tokens and 25.45 to 44.80 after 32,000, in the last confirmation), prefill held at 239.57 tok/s (from 239.95), 100% greedy match, 2,120 MiB free at 32K.
+- **What changed,** all on by default with no new required switch (env vars only turn individual paths off):
+  - **One-query indexed-bias decode flash attention** (`fattn-ibias-dec.cu`, `fattn-ibias-dec.cuh`, `fattn.cu`): replaces TILE on one-query decode with f16 K/V and D = 128; one CTA per (KV head, KV split) covers the whole GQA group, accumulates KQ/softmax/VKQ in F32, and skips fully masked chunks outside the sliding window. `GGML_CUDA_FATTN_IBIAS_DEC=0` restores TILE. Prefill is unchanged.
+  - **Trellis & packed decode GEMV kernels** (`ink2.cu`, `ink2.cuh`): trellis code tables (`ht*`, `rtr*`) staged in shared memory as exact f16 bits widened on read (`GGML_INK2_TAB16=0` restores f32); `x` staged with a 20-float stride per 16-weight chunk to eliminate 4-way shared-memory bank conflicts (`GGML_INK2_XPAD=0` restores dense); `ht3` state table pre-hashed into a 16 KiB device table built once on first decode (`GGML_INK2_PREHASH=0` turns it off); per-format launch shapes (2 rows/pass for NVFP4 experts, 4 rows/pass for the output head, next-chunk code prefetch for `ht3`/`lm6`); early f16 scale prefetch before table/`x` staging; and merged dense decode GEMVs (`mul_mat_multi` in `inkling2-loop.cpp`, `ink2_mul_mat_multi_kernel` in `ink2.cu`, `INK2_MULTI_OFF=1` turns it off) combining q/rel/o-gate into one launch and k/v into another.
+  - **Templated & batched Hadamard rotations** (`ink2.cu`, `ggml.c`, `ggml-cpu/ops.cpp`, `ggml.h`, `ggml-cuda.cu`): multi-set input rotations (`ggml_ink2_rht_sets`, `INK2_RHT_NO_MULTI=1` turns it off), templated split RHT (`ink2_rht_split_t_kernel<A, B, BW>` with odd-padded rows and register butterflies, `BW = 6` for 32×72, `GGML_INK2_RHT_NO_SPLIT_T=1` turns it off), mixed-size attention output rotations (`ink2_rht_mixed_kernel`, `INK2_RHT_NO_MIXED=1` turns it off), and producer-prologue rotation bridges (`ggml_ink2_rht_pro`, fusing SwiGLU into trellis down-expert input RHT and `sigmoid(og) * attn` into `o`'s input RHT).
+  - **Decode glue, launch batching & sibling bundles** (`ink2-glue.cu`, `ggml-inkling2.h`, `inkling2-loop.cpp`): compile-time glue kernels (`k_ink2_ctl_part_t`, `k_ink2_ctl_blend_t`, `k_ink2_slotsum_t`, `GGML_INK2_GLUE_RT` selects runtime originals); two-kernel depth mix (`k_ink2_mix_part` + `k_ink2_mix_out`); batched gated-visit front ends (message mix per loop pass, 3-way control down/blend, 3-row fused RMS norm); in-place conv history views (`ink2_rs_identity`, skipping 47 per-visit `GET_ROWS` gathers per token, `INK2_RS_GATHER=1` restores gathers); residual adds and MoE slot sum folded into the 64-thread conv glue kernel; sibling bundles (`k_ink2_clip3x`, `k_ink2_table_sr2`, `ink2_rht_router_kernel` with batched router GEMV pair loads, `INK2_NO_BUNDLE=1` turns them off).
+  - **256-thread bitwise-equivalent RMS norm, shared across models** (`norm.cu`, `rms_norm_f32_v1024<NS, pre_add>`): for 1 to 24 rows (1 row in the pre-add form) with `ncols` in `(1024, 8192]`, replaces the 1024-thread block with 256 threads replaying four virtual warps each in the same summation order, producing identical bits. Applies to every model using `rms_norm_mul_f32_cuda` or `rms_norm_f32_plain_cuda` in that range; `GGML_CUDA_RMS_V1024=0` restores the 1024-thread kernels.
+- **External ideas credited (no code copied):**
+  - Padded `x` in shared memory for packed expert GEMVs and the single-launch multi-matrix decode pattern draw on [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) (MIT, branch `inkling2`, `engine-inkling2/src-1c`) and [KaneQuah/p100-optimization-q8](https://github.com/KaneQuah/p100-optimization-q8) (MIT, `ggml_cuda_try_fuse_mmvq_multi`).
+  - Skipping redundant per-layer recurrent-state gathers on single-sequence decode draws on upstream llama.cpp discussion (issue #28841, PR #30139, MIT).
+- **Rebuilt from the run's export:** the 14-patch ancestry chain from `2de2132a` to champion 19 (`cef3e602`), checked blob for blob against every patch's index lines (51 blobs, 0 mismatches, engine tree `ee55cdf9`). All four off-branch champions (6, 8, 11, 15) were ported onto the chain before champion 19, so every confirmed gain of the run is present. Applied onto engine-v0.4.1 with zero source-file overlap (all 13 code files match champion 19 byte for byte, and all 7 of engine-v0.4.1's North-Mini-Code prefill files are untouched). Scanned for lab-only and private terms: 0 hits.
+- **Output:** champion 2 (`fattn-ibias-dec.cu`) switched decode attention accumulation from half2 to F32 inside the pack's reference limits; champions 3 through 19 keep bitwise-identical logits to champion 2. These numbers are the climb's, on engine-v0.4.0's base; the release gate measures this engine.
+
+## From engine-v0.4.1: North-Mini-Code-1.0 prefill
 
 The result of an automated prefill hill climb on North-Mini-Code-1.0 in Unsloth's UD-IQ3_XXS file, on one P100, which started from engine-v0.3.0 with the fix for a load with no GPU (tensorless `6ca26460`). Its judge measured the time to first token of a cold 4,096- and 32,768-token code prompt (their geometric mean) and held decode to 1% below the starting point, sampled decode to 3%, the teacher-forced output against the starting point's own (mean KL at most 0.005 nat, top-1 agreement at least 97.5%), and the card's free memory.
 
