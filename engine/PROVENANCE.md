@@ -1,13 +1,13 @@
 # Engine provenance: engine-v0.4.2
 
-This directory is the tensorless engine at release **engine-v0.4.2**: a fork of llama.cpp for the NVIDIA Tesla P100 (sm_60). Its kernels were developed and hill-climbed in automated campaigns; this release adds faster decode for Inkling-2-Mini (and a bitwise-equivalent 256-thread RMS norm for small decode batches), the work of a decode hill climb run on this repository's engine, to engine-v0.4.1.
+This directory is the tensorless engine at release **engine-v0.4.2**: a fork of llama.cpp for the NVIDIA Tesla P100 (sm_60). Its kernels were developed and hill-climbed in automated campaigns; this release adds faster decode for Inkling-2-Mini (and a bitwise-equivalent 256-thread RMS norm for small decode batches) plus sm_60 `Q2_0` / MTP decode kernels and Qwen3.5 decode fusions for Ternary-Bonsai-2.5-27B to engine-v0.4.1.
 
 | Item | Value |
 |---|---|
 | Upstream base | [JakeATX/llamAmpere](https://github.com/JakeATX/llamAmpere) `2cb16936b5d081a92f1d0369954561efb6d1e2c7` (MIT), itself a fork of [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant) and [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) |
-| Hill-climb commit | `cef3e6020f8279f6ee3b918a228bc1a57b11a00e` (engine tree `ee55cdf9`), champion 19 of the Inkling-2-Mini decode hill climb, on engine-v0.4.0's import (`2de2132a`) |
+| Hill-climb commits | Inkling-2-Mini decode: `cef3e6020f8279f6ee3b918a228bc1a57b11a00e` (engine tree `ee55cdf9`, champion 19 on `2de2132a`); Ternary-Bonsai-2.5-27B goal + decode: `04815e675e209d4f05f7676eb809d873688b8537` → `c01614cb5e7c04e32c6ddcdb59bdb17e479ba9c4` (engine tree `96480d04`, champion 7 on engine-v0.4.1 `8a0a93ce`) |
 | Previous release | engine-v0.4.1 (tensorless commit `8a0a93ce`, hill-climb commit `1bfd3d6b`, tree `44809b93`) |
-| Files changed from engine-v0.4.1 | 13 source files (2 new: `fattn-ibias-dec.cu`, `fattn-ibias-dec.cuh`), and this file |
+| Files changed from engine-v0.4.1 | 27 source/doc/config files (5 new: `fattn-ibias-dec.cu`, `fattn-ibias-dec.cuh`, `mmvq-q2-sm60.cu`, `mmvq-q2-sm60.cuh`, `engine/draft/p100-mtp.json`), and this file |
 
 ## What this fork adds
 
@@ -42,6 +42,21 @@ The result of an automated decode hill climb on Thinking Machines' Inkling-2-Min
   - Skipping redundant per-layer recurrent-state gathers on single-sequence decode draws on upstream llama.cpp discussion (issue #28841, PR #30139, MIT).
 - **Rebuilt from the run's export:** the 14-patch ancestry chain from `2de2132a` to champion 19 (`cef3e602`), checked blob for blob against every patch's index lines (51 blobs, 0 mismatches, engine tree `ee55cdf9`). All four off-branch champions (6, 8, 11, 15) were ported onto the chain before champion 19, so every confirmed gain of the run is present. Applied onto engine-v0.4.1 with zero source-file overlap (all 13 code files match champion 19 byte for byte, and all 7 of engine-v0.4.1's North-Mini-Code prefill files are untouched). Scanned for lab-only and private terms: 0 hits.
 - **Output:** champion 2 (`fattn-ibias-dec.cu`) switched decode attention accumulation from half2 to F32 inside the pack's reference limits; champions 3 through 19 keep bitwise-identical logits to champion 2. These numbers are the climb's, on engine-v0.4.0's base; the release gate measures this engine.
+
+## New in engine-v0.4.2: Ternary-Bonsai-2.5-27B Q2_0 & MTP decode
+
+The combined result of an automated goal campaign and decode hill climb on PrismML's Ternary-Bonsai-2.5-27B (`qwen35`, 64 hybrid full-attention/GDN blocks plus block 64 MTP draft head in `Q4_0`, 402 `Q2_0` ternary tensors in a block-1024 Hadamard-rotated basis) on one P100, starting from engine-v0.4.1 (`8a0a93ce`). Its judge measured streamed greedy decode with MTP drafting on 12 realistic chat, code and prose prompts (`decode_mtp_tps`), held plain decode (`decode_tps`, 512 and 32K) and cold 4,096-token prefill (`prefill_tps`) within 2% per step / 3% total, peak card memory at most 15,800 MiB at 64K context, and every reply against stock llama.cpp v1.1.0 CPU reference (at least 3 of 4 greedy replies matching with and without drafting, decode KL ≤ 0.001 nat, prefill bounds met, no NaN/Inf logits).
+
+- **The runs:**
+  - **Goal campaign** (champion 2, commit `04815e67`): met all 7 goals, taking plain decode to 38.73 / 30.28 tok/s (vs stock llama.cpp v1.1.0's 17.77 / 15.97) and MTP decode to 52.57 tok/s on the hill-climb cell (vs stock's 24.42 tok/s).
+  - **Decode hill climb:** 32 submissions, 6 confirmed improvements, MTP decode from 52.57 to 59.83 tok/s (+13.27%, product of confirmed gains; 2.45× stock llama.cpp v1.1.0), plain decode from 34.13 to 35.54 tok/s (40.37 after 512 tokens, 31.28 after 32,000), prefill held at 143.68 tok/s (from 143.52), draft acceptance held at 68.07%, 100% greedy match, 2,174 MiB free at 64K.
+- **What changed,** all on by default on sm_60 (switches only turn paths off):
+  - **Exact-integer HFMA2 `Q2_0` GEMV for sm_60** (`mmvq-q2-sm60.cu`, `mmvq-q2-sm60.cuh`, `mmvq.cu`, `common.cuh`, `ggml-cuda.cu`, `norm.cu`): replaces emulated-DP4A `Q2_0` MMVQ for 1 to 8 columns when `K % 1024 == 0` (exact integer dot per 32-weight block, one-time per-tensor ternary scan cached per pointer; `GGML_CUDA_Q2_SM60=0` restores stock MMVQ). For 3 to 8 verify columns, stages activation words once per call in a pre-pass fused into `q8_1` quantization and cached across sibling matmuls (`GGML_CUDA_Q2S_STAGE=0` turns it off), with PTX odd-t lane sum reduction in `mmv_q2_0_sm60_pre<3,4>`.
+  - **Load-time fused Qwen3.5 decode projections** (`llama-model.cpp`, `llama-model-loader.cpp`, `llama-model-loader.h`, `llama-graph.cpp`, `qwen35.cpp`): fuses `attn_q|k|v` (16 full-attention layers) and `ffn_gate|up` (all 64 layers) into single parent tensors on GPU layers for decode and draft-verify batches (`n_tokens <= 8`, skipped when LoRA adapters are loaded), and allows `ssm_beta|ssm_alpha` fusion when both share the same Hadamard transform.
+  - **GDN launch-count fusions** (`ggml-cuda.cu`, `chain.cu`, `chain.cuh`): fuses `RMS_NORM -> SCALE`, and extends `k_elem_chain` with row-period broadcast (`bcast = 2`) to fold GDN `alpha + ssm_dt` bias at verify widths `T > 1`.
+  - **Drafting settings & docs/tests** (`engine/draft/p100-mtp.json`: `draft-mtp`, `n_min 0`, `n_max 2`, `p_min 0.1`; `engine/docs/bonsai2.md`; `engine/tests/test-backend-ops.cpp`).
+- **Rebuilt from the runs' exports:** the 6-patch ancestry chain from engine-v0.4.1 (`8a0a93ce`) through `04815e67` to champion 7 (`c01614cb`), checked blob for blob against every patch's index lines (26 blobs, 0 mismatches, engine tree `96480d04`). Champion 7 ported off-branch champion 5 onto champion 6, so every confirmed gain is present. Stacked onto `release/engine-v0.4.2` cleanly with 14 files matching champion 7 byte for byte and disjoint hunks merged cleanly in `ggml-cuda.cu` and `norm.cu`. Scanned for lab-only and private terms: 0 hits.
+- **Output:** exact-integer `Q2_0` dot products and bitwise-equivalent decode fusions keep `draft_accept_pct` at 68.0711% and 100% greedy match across all 6 promotions. These numbers are the climb's on engine-v0.4.1's base; the release gate measures this combined engine.
 
 ## From engine-v0.4.1: North-Mini-Code-1.0 prefill
 
