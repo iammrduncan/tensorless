@@ -6,14 +6,14 @@ sidebar:
   order: 3
 ---
 
-A launch target is one recipe: one model on one card, released after its image was measured on that card. tensorless v0.4.1 has three, all on the NVIDIA Tesla P100 16 GB and all on `engine-v0.4.1`. A fourth recipe, Inkling-2-Mini, is a [draft](#draft-in-v041-inkling-2-mini), on `engine-v0.4.0`.
+A launch target is one recipe: one model on one card, released after its image was measured on that card. tensorless v0.4.2 has three, all on the NVIDIA Tesla P100 16 GB and pinned on `engine-v0.4.1` (the latest P100-gated image). A fourth recipe, Inkling-2-Mini, is a [draft](#draft-in-v042-inkling-2-mini), moved to `engine-v0.4.2`.
 
 | Command | Short name | Card | Decode | Prefill | Decode at 32K |
 |---|---|---|---:|---:|---:|
 | `tensorless run iamMrDuncan/Qwen3.8-27B-PN3-GGUF` | `pn3` | 1× Tesla P100 16 GB | 30.4 | 200 | – |
 | `tensorless run iamMrDuncan/Qwen3.8-27B-UD-IQ3_XXS-Q3Floor-GGUF` | `q3floor` | 1× Tesla P100 16 GB | 26.5 | – | 24.5 |
 | `tensorless run unsloth/North-Mini-Code-1.0-GGUF` | `nmc` | 1× Tesla P100 16 GB | 79.8 | 642 | 66.1 |
-| `tensorless run shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB --allow-draft` (draft) | `inkling2-mini` | 1× Tesla P100 16 GB | 28.5 | 240 | 25.5 |
+| `tensorless run shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB --allow-draft` (draft) | `inkling2-mini` | 1× Tesla P100 16 GB | 50.7 | 598 | 45.3 |
 
 Card is how many cards and which: every launch target today runs on one. Tokens a second, greedy. These are the numbers in each recipe's `[receipt]`:
 - decode after a short prompt (North-Mini-Code-1.0: 4,096 tokens);
@@ -139,9 +139,9 @@ The model and its 65,536-token context take most of the card's 16 GB: the publis
 
 North-Mini-Code-1.0's recipe differs in four places: a context of 36,864 tokens, a q8_0 KV cache (`-ctk q8_0 -ctv q8_0`), and no `-ot token_embd.weight=CUDA0` or `-sm none`. Those are the settings its hill climb's judge ran. The published image used 13,877 MiB idle and 14,431 MiB from its first prompt on, 32K prompts included: 22 MiB more than engine-v0.4.0's image. At a chat turn that reused the prompt cache it rose to 15,295 MiB, with 976 MiB still free. engine-v0.4.0's image did the same in the same hour, to 15,273 MiB, so the step is not new in this release; its cause is not known ([receipt](https://github.com/iammrduncan/tensorless/blob/main/docs/receipts/engine-v0.4.1/North-Mini-Code-1.0-GGUF-p100.md#gpu-memory-at-the-chats-second-pass)).
 
-## Draft in v0.4.1: Inkling-2-Mini
+## Draft in v0.4.2: Inkling-2-Mini
 
-Not a launch target yet. Its recipe stays on `engine-v0.4.0` and pins that release's published image, `0.4.0-sm60`, which has not been measured with this model on a P100, so the recipe is a draft: `pull`, `run` and `serve` refuse it unless you pass `--allow-draft`, and then run a configuration nobody has measured on the published image. It becomes a launch target in a later patch release, once it has been. `tensorless info inkling2-mini` and `--dry-run` show it.
+Not a launch target yet. Its recipe moves to `engine-v0.4.2` and pins that release's published image, `0.4.2-sm60`, which has not been measured with this model on a P100 yet, so the recipe stays a draft: `pull`, `run` and `serve` refuse it unless you pass `--allow-draft`, and then run a configuration nobody has measured on the published image. It becomes a launch target in a later patch release, once it has been. `tensorless info inkling2-mini` and `--dry-run` show it.
 
 Thinking Machines' Inkling-2-Mini (architecture `inkling2_loop`: 24 layers, 8 of 128 experts per token, a core of middle layers that runs three times), in LookAtMyQuant's 12.8 GB pack, unmodified. The pack is not one GGUF file: it is 63 files that the engine reads in place, after a prepare step writes a small GGUF that names the pack's arrays. See [Recipe file](recipes.md#modelpack).
 
@@ -155,16 +155,16 @@ Thinking Machines' Inkling-2-Mini (architecture `inkling2_loop`: 24 layers, 8 of
 | Prepare step | `python3 -E -s /opt/tensorless/inkling-prepare/prepare.py`, in the engine image, before each serve |
 | License | Apache-2.0 (from thinkingmachines/Inkling-2-Mini and shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB) |
 | Card | `p100`: compute capability 6.0, at least 16,000 MiB, driver 525.60.13 or newer |
-| Engine release | `engine-v0.4.0`, `sm60` |
-| Image | `ghcr.io/iammrduncan/tensorless-engine@sha256:4a0153230be9e2b5957a5aaf58cbb0ba1f79bfeb94eacd4617189f16ca35e997` (tag `0.4.0-sm60`), not yet measured with this model |
+| Engine release | `engine-v0.4.2`, `sm60` |
+| Image | `ghcr.io/iammrduncan/tensorless-engine@sha256:3b7e32653b76edad4b08a48155cfb448a6d4e58dd808dbd5fa0aa3a4ffc5e739` (tag `0.4.2-sm60`), not yet measured with this model |
 | Context | 32,768 tokens, f16 KV cache |
 | Recipe | [`recipes/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB/p100.toml`](https://github.com/iammrduncan/tensorless/blob/main/recipes/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB/p100.toml) |
 
 | Measure | Value | Scope |
 |---|---:|---|
-| Decode after a 512-token prompt | 28.52 tok/s | research build, the goal campaign's judge: median of 3 greedy replies of 128 tokens |
-| Decode after a 32,000-token prompt | 25.45 tok/s | the same, median of 2 |
-| Prefill, 4,096 tokens | 239.89 tok/s | the same, a cold prompt |
-| Peak card memory | 14,151 MiB | the same, at a 32,768-token context |
+| Decode after a 512-token prompt | 50.66 tok/s | research build, prefill hill climb champion 37 (stacked on decode champion 19): median of 3 greedy replies of 128 tokens |
+| Decode after a 32,000-token prompt | 45.28 tok/s | the same, median of 2 |
+| Prefill, 4,096 tokens | 597.98 tok/s | the same, a cold prompt (TTFT 6.85 s) |
+| Free card memory at 32K | 530 MiB | the same, at a 32,768-token context (within the 15,800 MiB peak cap) |
 
-Its arguments are `-np 1 -ngl 99 -ctk f16 -ctv f16 -lm none -fit off --threads-http 4 -b 512 -ub 512 -fa auto --jinja`, with the same 21 engine switches as the other recipes and no `GGML_CUDA_SYNC_SCHED`, so the engine's default, `blocking`: what the campaign's judge ran, apart from `--jinja`.
+Its arguments are `-np 1 -ngl 99 -ctk f16 -ctv f16 -lm none -fit off --threads-http 4 -b 512 -ub 512 -fa auto --jinja`, with the same 21 engine switches as the other recipes and no `GGML_CUDA_SYNC_SCHED`, so `engine-v0.4.2`'s default, `spin`: what the prefill climb's judge ran, apart from `--jinja`.

@@ -1,12 +1,12 @@
 ---
 title: "Known limits"
-description: "What tensorless v0.4.1 does not do yet, what has not been measured, and what to avoid."
+description: "What tensorless v0.4.2 does not do yet, what has not been measured, and what to avoid."
 type: project
 sidebar:
   order: 5
 ---
 
-tensorless v0.4.1 is an early release. This page lists what it does not do yet, what has not been measured, and the one thing to avoid. Each item says what is true today; none of them is a promise of when it will change.
+tensorless v0.4.2 is an early release. This page lists what it does not do yet, what has not been measured, and the one thing to avoid. Each item says what is true today; none of them is a promise of when it will change.
 
 ## Long context is not measured for the Qwen3.8-27B models
 
@@ -17,9 +17,9 @@ For the two Qwen3.8-27B models, the receipts measure decode at short context, 25
 
 Both Qwen3.8-27B recipes still allocate the full 65,536-token context. North-Mini-Code-1.0 was measured after a 32K prompt, at 66 tok/s; its recipe allocates 36,864 tokens, and nothing longer has been measured.
 
-## Inkling-2-Mini is a draft
+## Inkling-2-Mini is a draft, and engine-v0.4.2 is not gated on a P100 yet
 
-The Inkling-2-Mini recipe stays on engine-v0.4.0 and pins its image, `0.4.0-sm60`, which has not been measured with the model on a P100: its numbers are the research build's. `pull`, `run` and `serve` refuse it unless you pass `--allow-draft`, and with it they run a configuration the release gate has not seen. It becomes a launch target in a later patch release, once its gate has run. Also not measured for it: `/v1/chat/completions` (its chat template has a thinking channel, and how the server shows it was not checked), the prompt cache across turns, contexts above 32,768 tokens and a load with no GPU. See its [receipt draft](https://github.com/iammrduncan/tensorless/blob/main/docs/receipts/engine-v0.4.0/Inkling-2-Mini-LookAtMyQuant-12.8GB-p100.md).
+The Inkling-2-Mini recipe moves to `engine-v0.4.2` and pins its image, `0.4.2-sm60`, which has not been measured with the model on a P100 yet: its numbers are the research builds' (decode and prefill hill climbs). `pull`, `run` and `serve` refuse it unless you pass `--allow-draft`, and with it they run a configuration the release gate has not seen. The three released launch targets (`Qwen3.8-27B-PN3`, `Q3Floor` and `North-Mini-Code-1.0`) stay pinned on `engine-v0.4.1` (`0.4.1-sm60`) until `0.4.2-sm60` has passed the P100 release gate with them. Also not measured for Inkling-2-Mini: `/v1/chat/completions` (its chat template has a thinking channel, and how the server shows it was not checked), the prompt cache across turns, contexts above 32,768 tokens and a load with no GPU. See its [receipt draft](https://github.com/iammrduncan/tensorless/blob/main/docs/receipts/engine-v0.4.2/Inkling-2-Mini-LookAtMyQuant-12.8GB-p100.md). Ternary-Bonsai-2.5-27B's `Q2_0` kernels are in `engine-v0.4.2`, with no launcher recipe yet.
 
 ## The quality checks were not repeated for this engine
 

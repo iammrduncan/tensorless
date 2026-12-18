@@ -4,6 +4,7 @@
 #include "fattn-mma-turbo.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-ibias-dec.cuh"
 #include "fattn.cuh"
 
 #include <atomic>
@@ -1044,6 +1045,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (dst->src[6] != nullptr) {
         // indexed bias: TILE only, see ggml_cuda_get_best_fattn_kernel
         GGML_ASSERT(ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst) == BEST_FATTN_KERNEL_TILE);
+        if (ggml_cuda_fattn_ibias_dec_applicable(dst)) {
+            ggml_cuda_fattn_path_note("ibias_dec1", dst, (int) (dst->src[0]->ne[2] / dst->src[1]->ne[2]));
+            ggml_cuda_fattn_ibias_dec(ctx, dst);
+            return;
+        }
         ggml_cuda_fattn_path_note("tile_ibias", dst, 0);
         ggml_cuda_flash_attn_ext_tile(ctx, dst);
         return;

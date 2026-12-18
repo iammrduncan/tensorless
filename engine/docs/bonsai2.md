@@ -62,6 +62,12 @@ The v0.3.1 `PTQ1_0` kernels do the following, all bit-exact against the Prism re
 - Rows per block at widths 2-4 drop from 8 to 2 for `PTQ1_0` (register pressure).
 - The dp4a products run on the unsigned digits 0..2 and the exact per-sub-block activation sum is subtracted once at the end, instead of a byte-wise `-1` correction on every 4-weight group. Same values, same summation order.
 
+## SM60 Q2_0 decode kernel (Ternary-Bonsai-2.5-27B on a P100)
+
+sm_60 has no DP4A, so the stock `vec_dot_q2_0_q8_1` emulates it and repeats the code unpack per column. `mmvq-q2-sm60.cu` replaces it for `Q2_0` at 1-8 columns (decode and MTP verify) when K is a multiple of 1024: the products are summed in fp16 (HFMA2) with every partial sum an exact integer, so the result is the same integer dot per 32-weight block as DP4A and the CPU, scaled the same way. The 2-bit codes are masked in place into half2 lanes (exact small or denormal values), the activations are staged once per block in shared memory divided by matching powers of two, and the biased accumulators are read back as integers (no half to float conversions). Each code word is decoded once per row and reused by every column. On by default on cc 6.0; `GGML_CUDA_Q2_SM60=0` restores the stock MMVQ path.
+
+On the P100 (server, -c 65536, greedy) decode goes from 32.2 to 38.3 tok/s, and the MTP verify of 3 columns costs about 1.6 single GEMVs instead of about 2.2. `draft/p100-mtp.json` drafts at most 2 tokens (p_min 0.1): with this kernel, 3 drafts lose on prose (about 40% acceptance) and 2 measured best over twelve chat, code and prose prompts (drafting on over off 1.31-1.33x, against 0.95x for the seed at 3 drafts).
+
 ## Validation
 
 Validated on an RTX 3090 Ti (SM86), Release CUDA build:

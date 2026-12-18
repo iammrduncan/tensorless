@@ -2331,6 +2331,40 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             target->emplace(weight, transform);
         }
 
+        // a fused parent multiplies its activation once for all of its parts (q|k|v of an attention layer, gate|up of a
+        // dense FFN), so it takes their common transform; parts that rotate differently cannot share one matmul
+        const auto fuse_transform = [&](const ggml_tensor * parent, const std::vector<const ggml_tensor *> & parts) {
+            const auto lookup = [&](const ggml_tensor * w) {
+                const auto it = hadamard_rotations.find(w);
+                return it == hadamard_rotations.end() ? nullptr : &it->second;
+            };
+            const llama_hadamard_transform * t0 = lookup(parts[0]);
+            for (const ggml_tensor * part : parts) {
+                const llama_hadamard_transform * t = lookup(part);
+                const bool same = t == t0 || (t && t0 && t->rot == t0->rot && t->signs == t0->signs &&
+                        t->perm_hd == t0->perm_hd && t->perm_nk == t0->perm_nk && t->perm_rep == t0->perm_rep);
+                if (!same) {
+                    throw std::runtime_error(format("prism.hadamard: fused %s has parts rotated differently (%s)",
+                                ggml_get_name(parent), ggml_get_name(part)));
+                }
+            }
+            if (t0) {
+                hadamard_rotations.emplace(parent, *t0);
+            }
+        };
+        for (const auto & layer : layers) {
+            if (layer.wqkv && layer.wq && layer.wq->view_src == layer.wqkv) {
+                fuse_transform(layer.wqkv, { layer.wq, layer.wk, layer.wv });
+            }
+            if (layer.ffn_gate && layer.ffn_up && layer.ffn_up->view_src && layer.ffn_gate->view_src == layer.ffn_up->view_src) {
+                fuse_transform(layer.ffn_up->view_src, { layer.ffn_gate, layer.ffn_up });
+            }
+            if (layer.ssm_beta_alpha_fused && layer.ssm_beta && layer.ssm_alpha &&
+                    layer.ssm_beta->view_src == layer.ssm_beta_alpha_fused && layer.ssm_alpha->view_src == layer.ssm_beta_alpha_fused) {
+                fuse_transform(layer.ssm_beta_alpha_fused, { layer.ssm_beta, layer.ssm_alpha });
+            }
+        }
+
         LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign vector(s)\n",
                 __func__, hadamard_rotations.size() + hadamard_inverses.size(), hadamard_inverses.size(),
                 rotations.size(), sign_tensors.size());

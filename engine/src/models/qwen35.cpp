@@ -38,8 +38,16 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0;
     int mtp_flags = !ml.load_mtp ? TENSOR_SKIP : 0;
 
-
-
+    // q/k/v of an attention layer and gate/up of a dense FFN can be row ranges of one parent each (no bytes of their own),
+    // so decode and verify widths run one matmul per group. Only on a GPU layer with no row or tensor split, and only for
+    // plain weights (no biases or scales). The parent takes the parts' Hadamard transform (llama_model_base::load_tensors).
+    const auto views_on_gpu = [&](int il) {
+        return dev_layer(il) != nullptr && ggml_backend_dev_type(dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+               split_mode() != LLAMA_SPLIT_MODE_ROW && split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+    };
+    const auto meta = [&](llm_tensor t, const char * suffix, int il) {
+        return ml.get_tensor_meta(tn(t, suffix, il).str().c_str());
+    };
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
     // output
@@ -67,8 +75,26 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), { n_embd }, flags);
 
         if (!hparams.is_recr(il)) {
-            // Attention layers
-            create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+            // Attention layers: wq (with gate), wk, wv as row ranges of one wqkv parent when they are plain weights of one type
+            const bool qkv_views = flags == 0 && views_on_gpu(il) &&
+                    meta(LLM_TENSOR_ATTN_Q, "weight", il) != nullptr &&
+                    meta(LLM_TENSOR_ATTN_K, "weight", il) != nullptr && meta(LLM_TENSOR_ATTN_V, "weight", il) != nullptr &&
+                    meta(LLM_TENSOR_ATTN_Q, "weight", il)->type == meta(LLM_TENSOR_ATTN_K, "weight", il)->type &&
+                    meta(LLM_TENSOR_ATTN_Q, "weight", il)->type == meta(LLM_TENSOR_ATTN_V, "weight", il)->type &&
+                    meta(LLM_TENSOR_ATTN_QKV, "weight", il) == nullptr &&
+                    meta(LLM_TENSOR_ATTN_Q, "bias", il) == nullptr && meta(LLM_TENSOR_ATTN_K, "bias", il) == nullptr &&
+                    meta(LLM_TENSOR_ATTN_V, "bias", il) == nullptr &&
+                    meta(LLM_TENSOR_ATTN_Q, "scale", il) == nullptr && meta(LLM_TENSOR_ATTN_K, "scale", il) == nullptr &&
+                    meta(LLM_TENSOR_ATTN_V, "scale", il) == nullptr;
+            if (qkv_views) {
+                const int qkv_flags = flags | llama_model_loader::TENSOR_QKV_VIEW;
+                layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", il), { n_embd, n_embd_head_k * n_head * 2 }, qkv_flags);
+                layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", il), { n_embd, n_embd_k_gqa },              qkv_flags);
+                layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", il), { n_embd, n_embd_v_gqa },              qkv_flags);
+                layer.wqkv = layer.wq->view_src;
+            } else {
+                create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+            }
             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_embd_head_k * n_head, n_embd }, flags);
 
             // Q/K normalization for attention layers
@@ -88,11 +114,12 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
             layer.ssm_dt         = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   il), { hparams.ssm_dt_rank }, flags);
             layer.ssm_a          = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             il), { hparams.ssm_dt_rank }, flags);
             // ssm_beta and ssm_alpha are views of one [n_embd, 2*n_v_heads] tensor, so T=1 decode runs them as one GEMV
-            // (single device only: a split buffer type would split the views' rows)
+            // (a GPU layer with no row or tensor split: a split buffer type would split the views' rows; the default
+            // layer split keeps each layer's buffer whole)
             const ggml_tensor * beta_meta  = ml.get_tensor_meta(tn(LLM_TENSOR_SSM_BETA,  "weight", il).str().c_str());
             const ggml_tensor * alpha_meta = ml.get_tensor_meta(tn(LLM_TENSOR_SSM_ALPHA, "weight", il).str().c_str());
             const bool fused_ba = beta_meta != nullptr && alpha_meta != nullptr && beta_meta->type == alpha_meta->type &&
-                    split_mode() == LLAMA_SPLIT_MODE_NONE;
+                    views_on_gpu(il);
             const int  ba_flags = fused_ba ? flags | llama_model_loader::TENSOR_SSM_BETA_ALPHA_VIEW : flags;
             layer.ssm_beta       = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", il), { n_embd, n_v_heads }, ba_flags);
             layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", il), { n_embd, n_v_heads }, ba_flags);
@@ -104,9 +131,15 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         // EXL3 fused layout: ffn_up = [ffn_gate | ffn_up] (ne1 = 2*n_ff) and ffn_gate absent (the FFN uses swiglu).
         const ggml_tensor * up_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_UP, "weight", il).str().c_str());
         const bool fused_gate_up = up_meta != nullptr && up_meta->ne[1] == 2 * n_ff;
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, fused_gate_up ? (flags | TENSOR_NOT_REQUIRED) : flags);
+        // plain gate and up of one type, on a GPU layer: ffn_gate / ffn_up are row ranges of one parent (see the graph)
+        const bool gate_up_views = !fused_gate_up && flags == 0 && views_on_gpu(il) &&
+                meta(LLM_TENSOR_FFN_GATE, "weight", il) != nullptr && up_meta != nullptr &&
+                meta(LLM_TENSOR_FFN_GATE, "weight", il)->type == up_meta->type &&
+                meta(LLM_TENSOR_FFN_GATE, "scale", il) == nullptr && meta(LLM_TENSOR_FFN_UP, "scale", il) == nullptr;
+        const int gate_up_flags = gate_up_views ? flags | llama_model_loader::TENSOR_GATE_UP_VIEW : flags;
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, fused_gate_up ? (flags | TENSOR_NOT_REQUIRED) : gate_up_flags);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {  n_ff, n_embd}, flags);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd, fused_gate_up ? 2 * n_ff : n_ff}, flags);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd, fused_gate_up ? 2 * n_ff : n_ff}, gate_up_flags);
         GGML_ASSERT(!fused_gate_up || layer.ffn_gate == nullptr);
 
         // Require every tensor when the parallel branch is enabled.
@@ -333,6 +366,17 @@ static ggml_tensor * qwen35_build_dense_ffn(llm_graph_context & g, const llama_l
             nullptr,
             LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
     }
+    // gate and up are row ranges of one parent (loader): a decode or draft-verify batch runs one matmul over [gate | up]
+    // and swiglu; LoRA adapters are looked up per weight, so with any loaded they keep the separate matmuls
+    if (layer.ffn_gate->view_src != nullptr && layer.ffn_gate->view_src == layer.ffn_up->view_src &&
+            layer.ffn_up_s == nullptr && layer.ffn_gate_s == nullptr && g.n_tokens <= 8 && (!g.loras || g.loras->empty())) {
+        return g.build_ffn(cur,
+            layer.ffn_up->view_src, nullptr, nullptr,
+            nullptr,                nullptr, nullptr,
+            layer.ffn_down,         nullptr, layer.ffn_down_s,
+            nullptr,
+            LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
+    }
     return g.build_ffn(cur,
         layer.ffn_up,   nullptr, layer.ffn_up_s,
         layer.ffn_gate, nullptr, layer.ffn_gate_s,
@@ -531,9 +575,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     ggml_tensor * z         = qkvz.second;
 
     // T=1: one GEMV over the fused [ssm_beta; ssm_alpha] rows; beta and alpha are contiguous views of its output.
-    // build_lora_mm finds the LoRA adapters, the Hadamard rotation and the EXL3 side of a weight by that weight's
-    // tensor, so the fused parent would silently lose them (and the scale tensor is applied per weight): fuse only
-    // when neither weight has any of them, else keep the two separate build_lora_mm calls below.
+    // build_lora_mm finds the LoRA adapters and the EXL3 side of a weight by that weight's tensor, so the fused parent
+    // would silently lose them (and the scale tensor is applied per weight): fuse only when neither weight has any
+    // of them, else keep the two separate build_lora_mm calls below. The Hadamard rotation is not checked here: the
+    // parent takes the parts' transform at load (llama_model_base::load_tensors), which requires both parts to match.
     const auto & ba_layer = model.layers[il];
     const auto has_side_input = [&](ggml_tensor * w) {
         for (const auto & lora : *loras) {
@@ -541,8 +586,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
                 return true;
             }
         }
-        return (hadamard_rotations != nullptr && hadamard_rotations->count(w) > 0) ||
-               (model_ref != nullptr && model_ref->exl3_side_of(w) != nullptr);
+        return model_ref != nullptr && model_ref->exl3_side_of(w) != nullptr;
     };
     const bool fused_ba = ba_layer.ssm_beta_alpha_fused != nullptr && n_seq_tokens*n_seqs == 1 &&
             ba_layer.ssm_beta_s == nullptr && ba_layer.ssm_alpha_s == nullptr &&

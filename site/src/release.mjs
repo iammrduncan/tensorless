@@ -24,11 +24,16 @@ export const recipes = walk(recipesDir)
 
 /** Versions and the measurements of the published image, as the receipts state them. */
 export const release = {
-  launcher: "0.4.1",
-  engine: "engine-v0.4.1",
-  image: "ghcr.io/iammrduncan/tensorless-engine:0.4.1-sm60",
-  digest: "sha256:c89e60b34a0f6098db20f2f2b43c78a93bb70192833cf7656b4a84ae8974346a",
-  // tensorless bench on the published image, one Tesla P100-PCIE-16GB, 2026-11-27, with
+  launcher: "0.4.2",
+  engine: "engine-v0.4.2",
+  image: "ghcr.io/iammrduncan/tensorless-engine:0.4.2-sm60",
+  digest: "sha256:3b7e32653b76edad4b08a48155cfb448a6d4e58dd808dbd5fa0aa3a4ffc5e739",
+  // The three released launch targets stay pinned on engine-v0.4.1 (0.4.1-sm60), the last image
+  // measured on a real P100 for them, until engine-v0.4.2 passes the P100 release gate.
+  releasedEngine: "engine-v0.4.1",
+  releasedImage: "ghcr.io/iammrduncan/tensorless-engine:0.4.1-sm60",
+  releasedDigest: "sha256:c89e60b34a0f6098db20f2f2b43c78a93bb70192833cf7656b4a84ae8974346a",
+  // tensorless bench on the published 0.4.1-sm60 image, one Tesla P100-PCIE-16GB, 2026-11-27, with
   // GGML_CUDA_SYNC_SCHED=auto as the recipes set it (docs/receipts/engine-v0.4.1/).
   // North-Mini-Code-1.0's prompt was 411 tokens, the others' 429.
   measured: {
@@ -45,7 +50,7 @@ export const release = {
 };
 
 for (const r of recipes) {
-  if (r.status === "released" && r.engine.image.split("@")[1] !== release.digest) {
-    throw new Error(`${r.file} pins ${r.engine.image}, not the release digest ${release.digest}`);
+  if (r.status === "released" && r.engine.image.split("@")[1] !== release.releasedDigest) {
+    throw new Error(`${r.file} pins ${r.engine.image}, not the released-recipes digest ${release.releasedDigest}`);
   }
 }

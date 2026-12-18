@@ -12477,6 +12477,7 @@ static ink2_matrix ink2_matrix_of(const ggml_tensor * dst, int64_t slab) {
 }
 
 void ggml_compute_forward_ink2_mul_mat(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_get_op_params_i32(dst, 4) == 0 && "ink2_mul_mat with several sets: CUDA only");
     const ggml_tensor * x   = dst->src[4];
     const ggml_tensor * ids = dst->src[5];
     const ggml_tensor * map = dst->src[6];
@@ -12549,7 +12550,52 @@ void ggml_compute_forward_ink2_rel_bias(const ggml_compute_params * params, ggml
     }
 }
 
+// op param 3 bit 2: up to 5 output rotations of different sizes (see ggml_cuda_op_ink2_rht_mixed)
+static void ggml_compute_forward_ink2_rht_mixed(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int n_sets = ggml_get_op_params_i32(dst, 2);
+    const int64_t cnt = ggml_get_op_params_i32(dst, 4);
+    int64_t off_y = 0;
+    for (int set = 0; set < n_sets; ++set) {
+        const int32_t d = ggml_get_op_params_i32(dst, 5 + 2 * set);
+        const int64_t a = d & 0xfff;
+        const ggml_tensor * Bt = dst->src[5 + ((d >> 12) & 3)];
+        const int64_t b = Bt->ne[0], n = a * b;
+        const float * B = (const float *) Bt->data;
+        const float * so = (const float *) dst->src[set]->data;
+        const float * xb = (const float *) dst->src[8 + ((d >> 16) & 1)]->data + ggml_get_op_params_i32(dst, 6 + 2 * set);
+        const float scale = 1.0f / sqrtf((float) n);
+        std::vector<float> z(n);
+        for (int64_t c = params->ith; c < cnt; c += params->nth) {
+            const float * xs = xb + c * n;
+            for (int64_t ak = 0; ak < a; ++ak) {
+                for (int64_t bi = 0; bi < b; ++bi) {
+                    float acc = 0.0f;
+                    for (int64_t bk = 0; bk < b; ++bk) acc += B[bk * b + bi] * xs[ak * b + bk];
+                    z[ak * b + bi] = acc;
+                }
+            }
+            for (int64_t h = 1; h < a; h *= 2) {
+                for (int64_t j = 0; j < a; ++j) {
+                    if (j & h) continue;
+                    for (int64_t bi = 0; bi < b; ++bi) {
+                        const float u = z[j * b + bi], v = z[(j + h) * b + bi];
+                        z[j * b + bi] = u + v;
+                        z[(j + h) * b + bi] = u - v;
+                    }
+                }
+            }
+            float * yc = (float *) dst->data + off_y + c * n;
+            for (int64_t i = 0; i < n; ++i) yc[i] = (z[i] * scale) * so[i];
+        }
+        off_y += cnt * n;
+    }
+}
+
 void ggml_compute_forward_ink2_rht(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, 3) & 4) {
+        ggml_compute_forward_ink2_rht_mixed(params, dst);
+        return;
+    }
     const ggml_tensor * x  = dst->src[0];
     const ggml_tensor * Bt = dst->src[1];
     const float * si = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
@@ -12558,14 +12604,22 @@ void ggml_compute_forward_ink2_rht(const ggml_compute_params * params, ggml_tens
     const float scale = ggml_get_op_params_f32(dst, 1);
     const int64_t n = x->ne[0], b = Bt->ne[0], cnt = ggml_nelements(x) / n;
     const float * B = (const float *) Bt->data;
-    // ggml_ink2_rht_multi: set s takes its signs from src[2] (s = 0) or src[3 + s] and writes the s-th [n, cnt] slice
+    // ggml_ink2_rht_sets: set s reads its input and signs per op param 3 and writes the s-th [n, cnt] slice
     const int n_sets = std::max(1, ggml_get_op_params_i32(dst, 2));
+    const int32_t flags = ggml_get_op_params_i32(dst, 3);
+    GGML_ASSERT((flags & (3 << 16)) == 0 && "ggml_ink2_rht_pro: CUDA only");
     std::vector<float> xs(n), z(n);
     for (int64_t cs = params->ith; cs < cnt * n_sets; cs += params->nth) {
         const int64_t c = cs % cnt, set = cs / cnt;
-        if (set > 0) si = (const float *) dst->src[3 + set]->data;
-        else if (n_sets > 1) si = (const float *) dst->src[2]->data;
-        const float * xc = (const float *) x->data + c * n;
+        const ggml_tensor * xt = x;
+        if (flags & 1) {
+            const int k = (flags >> (4 + 2 * set)) & 3;
+            xt = k == 0 ? x : dst->src[6 + k];
+            const float * sg = (const float *) dst->src[2 + set]->data;
+            si = (flags & 2) ? nullptr : sg;
+            so = (flags & 2) ? sg : nullptr;
+        }
+        const float * xc = (const float *) xt->data + c * n;
         for (int64_t i = 0; i < n; ++i) xs[i] = si ? xc[i] * si[i] : xc[i];
         for (int64_t ak = 0; ak < a; ++ak) {
             for (int64_t bi = 0; bi < b; ++bi) {

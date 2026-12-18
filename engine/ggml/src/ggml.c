@@ -6763,6 +6763,29 @@ struct ggml_tensor * ggml_ink2_glue(
     return result;
 }
 
+struct ggml_tensor * ggml_ink2_glue_clip3(
+        struct ggml_context * ctx,
+        struct ggml_tensor ** x,
+        struct ggml_tensor ** scale,
+        struct ggml_tensor ** tau,
+        const float         * thr) {
+    int64_t ne = 0;
+    for (int i = 0; i < 3; ++i) {
+        GGML_ASSERT(x[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(x[i]));
+        ne += ggml_nelements(x[i]);
+    }
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne);
+    ggml_set_op_params_i32(result, 0, (int32_t) GGML_INK2_GLUE_CLIP3);
+    for (int i = 0; i < 3; ++i) {
+        ggml_set_op_params_f32(result, 3 + i, thr[i]);
+        result->src[3 * i + 0] = x[i];
+        result->src[3 * i + 1] = scale[i];
+        result->src[3 * i + 2] = tau[i];
+    }
+    result->op = GGML_OP_INK2_GLUE;
+    return result;
+}
+
 struct ggml_tensor * ggml_ink2_rel_bias(
         struct ggml_context * ctx,
         struct ggml_tensor  * kq,
@@ -6814,22 +6837,88 @@ struct ggml_tensor * ggml_ink2_rht_multi(
         struct ggml_tensor  * B,
         int                   a,
         float                 scale) {
+    struct ggml_tensor * xs[5] = { x, x, x, x, x };
+    GGML_ASSERT(n_sets >= 1 && n_sets <= 5);
+    return ggml_ink2_rht_sets(ctx, xs, signs_in, n_sets, false, B, a, scale);
+}
+
+// src[0] x, src[1] B, src[2] signs_in, src[4] x2; op param 3: bit 16 mode 1 (SwiGLU), bit 17 mode 2 (sigmoid gate)
+struct ggml_tensor * ggml_ink2_rht_pro(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * x2,
+        struct ggml_tensor  * signs_in,
+        struct ggml_tensor  * B,
+        int                   a,
+        float                 scale,
+        int                   mode) {
+    GGML_ASSERT(mode == 1 || mode == 2);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    const int64_t n = mode == 1 ? x->ne[0] / 2 : x->ne[0];
+    const int64_t cnt = ggml_nelements(x) / x->ne[0];
+    GGML_ASSERT(mode == 2 || x->ne[0] == 2 * n);
+    GGML_ASSERT(mode == 1 || (x2 && x2->type == GGML_TYPE_F32 && ggml_is_contiguous(x2) && ggml_are_same_shape(x, x2)));
+    GGML_ASSERT(B->type == GGML_TYPE_F32 && ggml_is_contiguous(B) && B->ne[0] == B->ne[1] && B->ne[0] * a == n);
+    GGML_ASSERT(a > 0 && (a & (a - 1)) == 0);
+    GGML_ASSERT(!signs_in || (signs_in->type == GGML_TYPE_F32 && ggml_nelements(signs_in) == n));
+    struct ggml_tensor * result = mode == 1 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, cnt, 2)
+                                            : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, cnt);
+    ggml_set_op_params_i32(result, 0, a);
+    ggml_set_op_params_f32(result, 1, scale);
+    ggml_set_op_params_i32(result, 2, 1);
+    ggml_set_op_params_i32(result, 3, 1 << (15 + mode));
+    result->op     = GGML_OP_INK2_RHT;
+    result->src[0] = x;
+    result->src[1] = B;
+    result->src[2] = signs_in;
+    result->src[4] = mode == 2 ? x2 : NULL;
+    return result;
+}
+
+// src[0] the first input, src[1] B, src[2 + z] set z's signs, src[7], src[8] the other distinct inputs;
+// op param 3: bit 0 set (sets layout), bit 1 the signs are output signs, bits 4 + 2 z.. set z's input (0..2)
+struct ggml_tensor * ggml_ink2_rht_sets(
+        struct ggml_context * ctx,
+        struct ggml_tensor ** xs,
+        struct ggml_tensor ** signs,
+        int                   n_sets,
+        bool                  out,
+        struct ggml_tensor  * B,
+        int                   a,
+        float                 scale) {
+    struct ggml_tensor * x = xs[0];
     const int64_t n = x->ne[0];
     GGML_ASSERT(n_sets >= 1 && n_sets <= 5);
     GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[2] == 1 && x->ne[3] == 1);
     GGML_ASSERT(B->type == GGML_TYPE_F32 && ggml_is_contiguous(B) && B->ne[0] == B->ne[1] && B->ne[0] * a == n);
     GGML_ASSERT(a > 0 && (a & (a - 1)) == 0);
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, x->ne[1], n_sets);
+    struct ggml_tensor * u[3] = { x, NULL, NULL };
+    int n_u = 1;
+    int32_t flags = 1 | (out ? 2 : 0);
+    for (int z = 0; z < n_sets; ++z) {
+        GGML_ASSERT(xs[z]->type == GGML_TYPE_F32 && ggml_is_contiguous(xs[z]) && ggml_are_same_shape(xs[z], x));
+        int k = 0;
+        while (k < n_u && u[k] != xs[z]) {
+            ++k;
+        }
+        if (k == n_u) {
+            GGML_ASSERT(n_u < 3);
+            u[n_u++] = xs[z];
+        }
+        flags |= k << (4 + 2 * z);
+        GGML_ASSERT(signs[z] && signs[z]->type == GGML_TYPE_F32 && ggml_nelements(signs[z]) == n);
+        result->src[2 + z] = signs[z];
+    }
     ggml_set_op_params_i32(result, 0, a);
     ggml_set_op_params_f32(result, 1, scale);
     ggml_set_op_params_i32(result, 2, n_sets);
+    ggml_set_op_params_i32(result, 3, flags);
     result->op     = GGML_OP_INK2_RHT;
     result->src[0] = x;
     result->src[1] = B;
-    for (int z = 0; z < n_sets; ++z) {
-        GGML_ASSERT(signs_in[z] && signs_in[z]->type == GGML_TYPE_F32 && ggml_nelements(signs_in[z]) == n);
-        result->src[z == 0 ? 2 : 3 + z] = signs_in[z];
-    }
+    result->src[7] = u[1];
+    result->src[8] = u[2];
     return result;
 }
 

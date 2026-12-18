@@ -46,6 +46,7 @@
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
 #include "ggml-cuda/pn-gemm-sm60.cuh"
+#include "ggml-cuda/prefill-chunk-launch.cuh"
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
@@ -378,12 +379,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
         if (prop.major == 12 && prop.minor == 1) {
             CUDA_CHECK(cudaSetDevice(physical_id));
             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
-        } else if (const char * sched_env = getenv("GGML_CUDA_SYNC_SCHED") ? getenv("GGML_CUDA_SYNC_SCHED") : "blocking";
+        } else if (const char * sched_env = getenv("GGML_CUDA_SYNC_SCHED") ? getenv("GGML_CUDA_SYNC_SCHED") : "spin";
                    sched_env[0] != '\0' && strcmp(sched_env, "auto") != 0) {
             // How a host thread waits in a stream/event synchronize. The driver default (auto) spins when there
             // are fewer GPUs than cores, which burns the launching thread's CPU share while the GPU works; under
-            // CPU contention that share is what the kernel launches need. blocking (the default here): sleep on
-            // an interrupt; yield: spin with sched_yield; spin: always spin; auto: the driver default.
+            // CPU contention that share is what the kernel launches need. spin (the default here): always spin;
+            // blocking: sleep on an interrupt; yield: spin with sched_yield; auto: the driver default.
             unsigned int flags = 0;
             if (strcmp(sched_env, "blocking") == 0) {
                 flags = cudaDeviceScheduleBlockingSync;
@@ -776,6 +777,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     };
 
     free_buf(q8_cache.ptr, q8_cache.dev);
+    free_buf(q8_cache.q2s_ptr, q8_cache.q2s_dev);
     for (const auto & r : q8_cache.retired) {
         free_buf(r.ptr, r.dev);
     }
@@ -785,6 +787,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
 
     q8_cache.ptr = nullptr;
+    q8_cache.q2s_ptr = nullptr;
     q8_cache.retired.clear();
     tq_rot_cache.ptr = nullptr;
     tq_rot_cache.retired.clear();
@@ -1824,6 +1827,32 @@ static void ggml_cuda_pn_prefetch_lookahead(ggml_backend_cuda_context & ctx, con
     }
 }
 
+// The batched Q2_0 MUL_MAT that the F32 chain's h2 route takes (ggml_cuda_mul_mat_cublas_impl): its weight is converted to fp16
+// straight from the codes, which is the fp16 the h2 GEMM rounds from the fp32 copy, so the output bits do not change. The shape
+// rules are the route's own: a contiguous weight, a contiguous F32 src1 of one 2D matrix, and not the chunked GEMM above 1024 columns.
+static bool ggml_cuda_q2_h2_f16_applies(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static const bool chunk_gemm = getenv("GGML_CUDA_PREFILL_CHUNK_GEMM") != nullptr;
+    if (src0->type != GGML_TYPE_Q2_0 || !ggml_is_contiguously_allocated(src0) || src1->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src1) || src1->ne[2] != 1 || src1->ne[3] != 1 || (chunk_gemm && src1->ne[1] > 1024)) {
+        return false;
+    }
+    return ggml_cuda_q2_h2_sm60_applies(src0->type, dst->ne[0], src1->ne[1], src1->ne[0], src0->ne[0], src1->ne[0], dst->ne[0]);
+}
+
+// A batched Q2_0 MUL_MAT on that route: a SWIGLU pair of these can take the GLU as the GEMM epilogue (ggml_cuda_try_pn_glu).
+static bool ggml_cuda_q2_batched_mul_mat(const ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT && ggml_cuda_q2_h2_f16_applies(node->src[0], node->src[1], node);
+}
+
+// The sink fold of a bias table (dst->src[2] = the sinks, one per column): column c of dst starts at -sinks[c], and the
+// product is added onto it with beta = 1. The sum rounds once, fl(acc + (-sink)) = fl(acc - sink), as the ggml_sub it replaces.
+static __global__ void k_table_sink_fill(float * dst, const float * sinks, const int64_t n_rows, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = -sinks[i / n_rows];
+    }
+}
+
 template<ggml_type compute_type>
 static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
@@ -1859,6 +1888,9 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
     ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
     ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
+    // a Q2_0 weight on the F32 chain's h2 route is held as fp16 (src0_h16), not as the fp32 copy src0_alloc
+    ggml_cuda_pool_alloc<half> src0_h16(ctx.pool());
+    const bool q2_h2_f16 = compute_type == GGML_TYPE_F32 && ggml_cuda_q2_h2_f16_applies(src0, src1, dst);
 
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
@@ -1896,6 +1928,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_ptr = (const cuda_t *) src0->data;
     } else if (pn_pf_ptr != nullptr) {
         src0_ptr = (const cuda_t *) pn_pf_ptr;
+        const size_t src0_bs = ggml_blck_size(src0->type);
+        s01 *= src0_bs;
+        s02 *= src0_bs;
+        s03 *= src0_bs;
+    } else if (q2_h2_f16) {
+        // the h2 route's fp16 weight, straight from the codes: the values of the fp32 copy below, rounded to half
+        src0_h16.alloc(ggml_nelements(src0));
+        ggml_cuda_pn_to_fp16(src0->type, src0->data, src0_h16.get(), ggml_nelements(src0), main_stream);
         const size_t src0_bs = ggml_blck_size(src0->type);
         s01 *= src0_bs;
         s02 *= src0_bs;
@@ -2014,6 +2054,22 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
 
+    // the bias-table product (one A for every batch, B and C contiguous across the batches): one GEMM over ne11*ne12.
+    // Each output column is the same 16-term dot product as in the batched call, so the bytes match it.
+    const bool table_shape = compute_type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 &&
+            ne13 == 1 && ne12 > 1 && s01 == ne10 && s11 == ne10 && s12 == ne11*ne10 && ne0 == ne01 &&
+            nbd2 == (size_t) ne0*ne11*sizeof(float);
+    if (dst->src[2]) {
+        // the sink fold: the destination starts at -sink, and the product below adds onto it (beta = 1)
+        GGML_ASSERT(table_shape);
+        static const float one = 1.0f;
+        const int64_t n_fill = ne0*ne11*ne12;
+        k_table_sink_fill<<<(int) ((n_fill + 255) / 256), 256, 0, main_stream>>>(
+                (float *) dst_ptr, (const float *) dst->src[2]->data, ne0, n_fill);
+        CUDA_CHECK(cudaGetLastError());
+        beta = &one;
+    }
+
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
@@ -2043,9 +2099,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 cudaStreamIsCapturing(main_stream, &cap_status);
                 if (cap_status != cudaStreamCaptureStatusNone) { n_workers = 0; }
             }
+            // Square rotation products: the full chunks go out as one launch of cuBLAS's own kernel (prefill-chunk-launch.cu).
+            // When it issues them, the loops below only run the remainder.
+            const bool chunks_launched = ggml_cuda_prefill_chunks_launch(main_stream, cublas_h, ne01, ne10, n_full, chunk_n,
+                    (const float *) alpha, (const float *) src0_ptr, s01, (const float *) src1_ptr, s11,
+                    (const float *) beta,  (float *) dst_ptr, ne0);
             if (n_workers <= 0) {
-                int64_t c = 0;
-                for (int64_t i = 0; i < n_full; ++i, c += chunk_n) {
+                int64_t c = chunks_launched ? n_full * chunk_n : 0;
+                for (int64_t i = 0; i < n_full && !chunks_launched; ++i, c += chunk_n) {
                     CUBLAS_CHECK(
                         cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                                 ne01, chunk_n, ne10,
@@ -2126,8 +2187,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     CUDA_CHECK(cudaStreamWaitEvent(main_stream, ev.join[w]));
                 }
             } else {
-                int64_t c = 0;
-                for (int64_t i = 0; i < n_full; ++i, c += chunk_n) {
+                int64_t c = chunks_launched ? n_full * chunk_n : 0;
+                for (int64_t i = 0; i < n_full && !chunks_launched; ++i, c += chunk_n) {
                     CUBLAS_CHECK(
                         cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                                 ne01, chunk_n, ne10,
@@ -2144,12 +2205,23 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                 (const float *) beta,  (float *) dst_ptr + c*ne0, ne0));
                 }
             }
-        } else if (ggml_cuda_pn_h2_sm60_applies(src0->type, src0->name, ne01, ne11_c, ne10, s01, s11, ne0)) {
-            // Depth-gated half2 GEMM for the last blocks' batched PN MUL_MAT (K/V projections keep the chain).
+        } else if (ggml_cuda_pn_h2_sm60_applies(src0->type, src0->name, ne01, ne11_c, ne10, s01, s11, ne0) ||
+                   ggml_cuda_q2_h2_sm60_applies(src0->type, ne01, ne11_c, ne10, s01, s11, ne0)) {
+            // Depth-gated half2 GEMM for the last blocks' batched PN MUL_MAT (K/V projections keep the chain); Q2_0 prefill
+            // ubatches take it at every depth on their fp32-dequantized weight.
             ggml_cuda_pool_alloc<half> b16(ctx.pool(), ggml_cuda_pn_h2_b_elems(ne01, ne11_c, ne10));
             ggml_cuda_pn_b_to_fp16(main_stream, (const float *) src1_ptr, b16.get(), ne01, ne11_c, ne10);
-            const int pn_h2_seg = ggml_cuda_pn_h2_sm60_seg(src0->name);
-            if (pn_glu_req.dst == dst) {
+            const int pn_h2_seg = src0->type == GGML_TYPE_Q2_0 ? 0 : ggml_cuda_pn_h2_sm60_seg(src0->name);
+            if (q2_h2_f16) {
+                // the same GEMM on the fp16 weight (src0_h16), which holds the fp32 copy's values rounded to half
+                if (pn_glu_req.dst == dst) {
+                    ggml_cuda_pn_h2_sm60_glu_f16(main_stream, src0_h16.get(), b16.get(), pn_glu_req.other, pn_glu_req.out,
+                                                 pn_glu_req.mine_is_gate, ne01, ne11_c, ne10, pn_h2_seg);
+                    pn_glu_req.consumed = true;
+                } else {
+                    ggml_cuda_pn_h2_sm60_f16(main_stream, src0_h16.get(), b16.get(), (float *) dst_ptr, ne01, ne11_c, ne10, pn_h2_seg);
+                }
+            } else if (pn_glu_req.dst == dst) {
                 ggml_cuda_pn_h2_sm60_glu(main_stream, (const float *) src0_ptr, b16.get(), pn_glu_req.other, pn_glu_req.out,
                                          pn_glu_req.mine_is_gate, ne01, ne11_c, ne10, pn_h2_seg);
                 pn_glu_req.consumed = true;
@@ -2187,6 +2259,13 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr, cu_data_type,   ne0,
                     cu_compute_type,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else if (table_shape) {
+        CUBLAS_CHECK(
+        cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                ne01, ne11*ne12, ne10,
+                (const float *) alpha, (const float *) src0_ptr, s01,
+                                       (const float *) src1_ptr, s11,
+                (const float *) beta,  (float       *)  dst_ptr, ne0));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -4258,6 +4337,8 @@ static bool ggml_cuda_match_moe_tail_decode(
 }
 
 
+static bool ggml_cuda_should_fuse_rms_norm_scale(const ggml_tensor * rms_norm, const ggml_tensor * scale);
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -4345,6 +4426,18 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
+    }
+
+    std::initializer_list<enum ggml_op> rms_norm_scale_ops = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+
+    if (is_equal(rms_norm_scale_ops, ops) && ggml_can_fuse(cgraph, node_idx, ops)) {
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * scale    = cgraph->nodes[node_idx + 1];
+        if (ggml_cuda_should_fuse_rms_norm_scale(rms_norm, scale)) {
+            int out_nodes[] = { node_idx + 1 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
     }
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
@@ -4574,9 +4667,11 @@ static int ggml_cuda_fuse_elem_chain(ggml_backend_cuda_context & ctx, const ggml
 
             if (!chain_ok_tensor(a)) break;
             if (binary && !chain_ok_tensor(b)) break;
-            // operand may be same-shape, or a single value broadcast over the run
-            const bool a_b = chain_ok_tensor(a) && (ggml_are_same_shape(a, nd) || ggml_nelements(a) == 1);
-            const bool b_b = !binary || (chain_ok_tensor(b) && (ggml_are_same_shape(b, nd) || ggml_nelements(b) == 1));
+            // operand may be same-shape, a single value broadcast over the run, or one row (ne[0] values) repeated
+            // over the run's rows: the GDN alpha + ssm_dt bias at verify widths T > 1
+            const auto row_b = [nd](const ggml_tensor * t) { return t->ne[0] == nd->ne[0] && ggml_nelements(t) == nd->ne[0]; };
+            const bool a_b = chain_ok_tensor(a) && (ggml_are_same_shape(a, nd) || ggml_nelements(a) == 1 || row_b(a));
+            const bool b_b = !binary || (chain_ok_tensor(b) && (ggml_are_same_shape(b, nd) || ggml_nelements(b) == 1 || row_b(b)));
             if (!a_b || !b_b) break;
 
             const ggml_tensor * other = nullptr;
@@ -4605,7 +4700,10 @@ static int ggml_cuda_fuse_elem_chain(ggml_backend_cuda_context & ctx, const ggml
                 if (is_intermediate) break;
             }
 
-            desc.bcast[len]         = other ? (ggml_nelements(other) == 1 ? 1 : 0) : 0;
+            // bcast: 0 same shape, 1 one value, 2 one row of ne[0] values repeated over the run
+            const bool other_row = other && !ggml_are_same_shape(other, nd) && ggml_nelements(other) != 1;
+            desc.bcast[len]         = other ? (ggml_nelements(other) == 1 ? 1 : (other_row ? 2 : 0)) : 0;
+            desc.period[len]        = other_row ? (int) nd->ne[0] : 0;
             desc.code[len]          = code;
             desc.other[len]         = other ? (const float *) other->data : nullptr;
             desc.chain_is_lhs[len]  = chain_lhs;
@@ -5011,7 +5109,8 @@ static bool ggml_cuda_try_pn_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * 
     ggml_tensor * a   = cgraph->nodes[i];
     ggml_tensor * b   = cgraph->nodes[i + 1];
     ggml_tensor * glu = cgraph->nodes[i + 2];
-    if (!ggml_cuda_pn_batched_mul_mat(a) || !ggml_cuda_pn_batched_mul_mat(b) || glu->op != GGML_OP_GLU ||
+    if (!(ggml_cuda_pn_batched_mul_mat(a) || ggml_cuda_q2_batched_mul_mat(a)) ||
+        !(ggml_cuda_pn_batched_mul_mat(b) || ggml_cuda_q2_batched_mul_mat(b)) || glu->op != GGML_OP_GLU ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
         return false;
     }
@@ -5111,6 +5210,7 @@ static bool ggml_cuda_try_swiglu_q8(ggml_backend_cuda_context & ctx, ggml_cgraph
     qc.size        = q8_bytes;
     qc.ne10_padded = npad;
     qc.type        = GGML_TYPE_Q8_0;
+    qc.q2s_valid   = false; // the staged layout of the entry this replaces
     return true;
 }
 
@@ -6577,11 +6677,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->ne[1] > max_ne1) { max_ne1 = cgraph->nodes[i]->ne[1]; }
         }
-        fprintf(stderr, "MEMDBG key=%016llx n_nodes=%d max_ne1=%lld free %lld -> %lld MiB (delta %lld) pool %lld -> %lld MiB\n",
+        size_t stack_limit = 0;
+        cudaDeviceGetLimit(&stack_limit, cudaLimitStackSize);
+        fprintf(stderr, "MEMDBG key=%016llx n_nodes=%d max_ne1=%lld free %lld -> %lld MiB (delta %lld) pool %lld -> %lld MiB stack_limit %lld\n",
                 (unsigned long long) graph_key, cgraph->n_nodes, (long long) max_ne1,
                 (long long) (memdbg_free_pre >> 20), (long long) (free_post >> 20),
                 (long long) (((int64_t) free_post - (int64_t) memdbg_free_pre) >> 20),
-                (long long) (memdbg_pool_pre >> 20), (long long) (cuda_ctx->pool().cached() >> 20));
+                (long long) (memdbg_pool_pre >> 20), (long long) (cuda_ctx->pool().cached() >> 20),
+                (long long) stack_limit);
     }
 
     return GGML_STATUS_SUCCESS;
@@ -7555,9 +7658,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_INK2_GLUE:
             return true;
         case GGML_OP_INK2_RHT:
+            if (ggml_get_op_params_i32(op, 3) & 4) {
+                return ggml_cuda_ink2_rht_mixed_supported(op); // several sizes (inkling2_loop's rot_out_mixed)
+            }
             return op->src[1]->ne[0] % 4 == 0 &&
                    (2 * op->ne[0] + op->src[1]->ne[0] * op->src[1]->ne[0]) * sizeof(float) <= 48 * 1024;
         case GGML_OP_INK2_MUL_MAT:
+            if (ggml_get_op_params_i32(op, 4) > 0) {
+                // several sets (inkling2_loop's mul_mat_multi; mul_mat_desc keeps x in src[1])
+                return (op->src[0]->type == GGML_TYPE_I64 ? op->src[1] : op->src[9])->ne[0] <= 10240;
+            }
             return op->src[4]->ne[0] <= 10240 && (op->src[5] == nullptr || op->src[5]->ne[1] <= 4096);
         case GGML_OP_TURBO_WHT:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
@@ -7810,6 +7920,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "q8_cache_hits") == 0) {
         return ctx->fusion_stats.q8_cache_hits;
     }
+    if (strcmp(name, "q2s_stage_hits") == 0) {
+        return ctx->fusion_stats.q2s_stage_hits;
+    }
     if (strcmp(name, "fused_add") == 0) {
         return ctx->fusion_stats.fused_add;
     }
@@ -7993,6 +8106,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
             cudaStreamCreateWithPriority(&ctx->streams[device][0], cudaStreamNonBlocking, greatest_priority) != cudaSuccess) {
             (void) cudaGetLastError();
             ctx->streams[device][0] = nullptr; // created on first use, at the default priority
+        }
+    }
+
+    // The per-thread call stack is 256 B, not the driver's 1 KiB default: 28 MiB on a P100 instead of 112 MiB
+    // (56 SMs x 2048 threads). GGML_CUDA_STACK_BYTES overrides it (1024 restores the default). A kernel that needs more
+    // makes the driver raise the limit; GGML_CUDA_MEM_DEBUG prints the limit after each graph, which shows any raise.
+    {
+        size_t stack_bytes = 256;
+        if (const char * e = getenv("GGML_CUDA_STACK_BYTES")) {
+            stack_bytes = (size_t) atoll(e);
+        }
+        ggml_cuda_set_device(device);
+        if (cudaDeviceSetLimit(cudaLimitStackSize, stack_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: cudaDeviceSetLimit(cudaLimitStackSize, %zu) failed\n", __func__, stack_bytes);
         }
     }
 

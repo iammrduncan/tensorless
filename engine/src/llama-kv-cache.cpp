@@ -2091,6 +2091,135 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     }
 }
 
+// dense variant of set_input_kq_mask_impl for models without alibi
+// every cell is evaluated for every token: the prefix copy of the legacy path only reuses cells that are
+// masked the same way for all tokens of the sequence (see seq_pos_min and the n_swa + 32 margin), so the
+// result is the same, and the per-cell state is hoisted out of the row loop
+template<typename T, bool causal, bool swa, bool is_2d>
+static void set_input_kq_mask_dense_impl(const args_set_input_kq_mask & args, T * data) {
+    const auto & ubatch  = args.ubatch;
+
+    const auto & v_cells       = args.v_cells;
+    const auto & seq_to_stream = args.seq_to_stream;
+
+    const uint32_t       n_swa    = args.n_swa;
+    const llama_swa_type swa_type = args.swa_type;
+
+    const int64_t n_kv = args.n_kv;
+
+    const T mask_keep = llama_cast<T>(0.0f);
+    const T mask_drop = llama_cast<T>(-INFINITY);
+
+    // the min position in the batch for each sequence
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+    }
+
+    // per sequence: the position of each cell and whether the cell is visible to the sequence
+    const llama_kv_cells * cells_seq[LLAMA_MAX_SEQ] = {};
+    std::vector<llama_pos> cpos[LLAMA_MAX_SEQ];
+    std::vector<uint8_t>   cvis[LLAMA_MAX_SEQ];
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+        if (cells_seq[seq_id] != nullptr) {
+            continue;
+        }
+
+        const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+        cells_seq[seq_id] = &cells;
+
+        cpos[seq_id].resize(n_kv);
+        cvis[seq_id].resize(n_kv);
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const bool vis = !cells.is_empty(j) && cells.seq_has(j, seq_id);
+
+            cvis[seq_id][j] = vis;
+            cpos[seq_id][j] = vis ? cells.pos_get(j) : 0;
+        }
+    }
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+        const llama_pos p1 = ubatch->pos[i];
+
+        // for M-RoPE
+        const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
+        const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
+
+        const llama_pos pmin  = seq_pos_min[seq_id];
+        const llama_kv_cells & cells = *cells_seq[seq_id];
+        const llama_pos * cp = cpos[seq_id].data();
+        const uint8_t   * cv = cvis[seq_id].data();
+
+        T * row = data + n_kv*i;
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const llama_pos p0 = cp[j];
+
+            bool keep = cv[j] != 0;
+
+            if (causal) {
+                // mask future tokens
+                keep = keep && p0 <= p1;
+
+                // M-RoPE causal mask
+                if (is_2d && keep && p0 == p1) {
+                    keep = !cells.ext_get(j).is_2d_gt(p1_x, p1_y);
+                }
+            }
+
+            // apply SWA if any
+            if (swa) {
+                // see llama_non_causal_type
+                const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= pmin;
+
+                keep = keep && (in_span || !llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1));
+            }
+
+            row[j] = keep ? mask_keep : mask_drop;
+        }
+    }
+}
+
+template<typename T, bool causal, bool swa>
+static void set_input_kq_mask_dense_impl(const args_set_input_kq_mask & args, T * data) {
+    const bool is_2d = args.ubatch->is_pos_2d();
+    if (is_2d) {
+        set_input_kq_mask_dense_impl<T, causal, swa, true> (args, data);
+    } else {
+        set_input_kq_mask_dense_impl<T, causal, swa, false>(args, data);
+    }
+}
+
+template<typename T, bool causal>
+static void set_input_kq_mask_dense_impl(const args_set_input_kq_mask & args, T * data) {
+    const bool swa = args.swa_type != LLAMA_SWA_TYPE_NONE;
+    if (swa) {
+        set_input_kq_mask_dense_impl<T, causal, true> (args, data);
+    } else {
+        set_input_kq_mask_dense_impl<T, causal, false>(args, data);
+    }
+}
+
+template<typename T>
+static void set_input_kq_mask_dense_impl(const args_set_input_kq_mask & args, T * data, bool causal_attn) {
+    if (causal_attn) {
+        set_input_kq_mask_dense_impl<T, true> (args, data);
+    } else {
+        set_input_kq_mask_dense_impl<T, false>(args, data);
+    }
+}
+
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     const uint32_t n_tokens = ubatch->n_tokens;
 
@@ -2124,10 +2253,21 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_tps            =*/ n_tps,
     };
 
+    // alibi keeps the legacy path: its mask values depend on the token position, so there is no shortcut to share
+    const bool dense = !hparams.use_alibi;
+
     if (dst->type == GGML_TYPE_F16) {
-        set_input_kq_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+        if (dense) {
+            set_input_kq_mask_dense_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+        } else {
+            set_input_kq_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+        }
     } else {
-        set_input_kq_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        if (dense) {
+            set_input_kq_mask_dense_impl<float>(args, (float *) dst->data, causal_attn);
+        } else {
+            set_input_kq_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
     }
 
     //const int64_t t_end = ggml_time_us();
@@ -2169,16 +2309,20 @@ void llama_kv_cache::set_input_rel_pos(ggml_tensor * dst, const llama_ubatch * u
     int32_t * data = (int32_t *) dst->data;
     const int64_t n_kv = dst->ne[0];
     const int64_t n_tokens = ubatch->n_tokens;
+    // an empty cell gets a position so far in the past that its distance is never in [0, extent), so the
+    // inner loop needs no branch on the cell state and vectorizes; positions stay far below 2^30
+    const int32_t empty_pos = -(1 << 30);
+    std::vector<int32_t> cpos(n_kv);
+    for (int64_t j = 0; j < n_kv; ++j) {
+        cpos[j] = cells.is_empty(j) ? empty_pos : (int32_t) cells.pos_get(j);
+    }
+
     for (int64_t i = 0; i < n_tokens; ++i) {
+        const int32_t pi = (int32_t) ubatch->pos[i];
+        int32_t * row = data + i*n_kv;
         for (int64_t j = 0; j < n_kv; ++j) {
-            int32_t v = extent;
-            if (!cells.is_empty(j)) {
-                const int64_t d = (int64_t) ubatch->pos[i] - cells.pos_get(j);
-                if (d >= 0 && d < extent) {
-                    v = (int32_t) d;
-                }
-            }
-            data[i*n_kv + j] = v;
+            const int32_t d = pi - cpos[j];
+            row[j] = (d >= 0 && d < extent) ? d : extent;
         }
     }
 }

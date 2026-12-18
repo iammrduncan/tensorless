@@ -20,7 +20,7 @@ tensorless models
 MODEL                                                CARD  STATUS    ENGINE         FITS  CACHED
 iamMrDuncan/Qwen3.8-27B-PN3-GGUF                     p100  released  engine-v0.4.1  yes   yes
 iamMrDuncan/Qwen3.8-27B-UD-IQ3_XXS-Q3Floor-GGUF      p100  released  engine-v0.4.1  yes   no
-shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB  p100  draft     engine-v0.4.0  yes   no
+shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB  p100  draft     engine-v0.4.2  yes   no
 unsloth/North-Mini-Code-1.0-GGUF                     p100  released  engine-v0.4.1  yes   no
 ```
 

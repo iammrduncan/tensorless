@@ -4,10 +4,10 @@
 # layers run three times), compressed by LookAtMyQuant into 63 files, 12,760,459,456 bytes (inkling2-packed-v1).
 # The engine reads the pack in place: nothing is converted or repacked. Before each serve, the prepare step writes a
 # small GGUF that names the pack's arrays, and llama-server is given that GGUF.
-# [run] is the configuration the goal campaign's judge measured it with, on this engine.
-# The image below is engine-v0.4.0's published image, 0.4.0-sm60. It has not been measured with this model yet, so the
-# recipe stays a draft until a later patch release gates it on a P100 (docs/receipts/engine-v0.4.0/).
-# GGML_CUDA_SYNC_SCHED is left at this engine's default, blocking, as the research build was measured.
+# [run] is the configuration the goal, decode and prefill campaigns' judges measured it with, on this engine.
+# The image below is engine-v0.4.2's published image, 0.4.2-sm60. It has not been measured with this model yet, so the
+# recipe stays a draft until a later patch release gates it on a P100 (docs/receipts/engine-v0.4.2/).
+# GGML_CUDA_SYNC_SCHED is left at this engine's default, spin, as the prefill climb's research build was measured.
 schema = 1
 status = "draft"
 
@@ -94,9 +94,9 @@ min_memory_mib     = 16000
 min_driver         = "525.60.13"
 
 [engine]
-release = "engine-v0.4.0"
+release = "engine-v0.4.2"
 arch    = "sm60"
-image   = "ghcr.io/iammrduncan/tensorless-engine@sha256:4a0153230be9e2b5957a5aaf58cbb0ba1f79bfeb94eacd4617189f16ca35e997"   # 0.4.0-sm60 (built as 0.4.0-rc1-sm60); not yet measured with this model
+image   = "ghcr.io/iammrduncan/tensorless-engine@sha256:3b7e32653b76edad4b08a48155cfb448a6d4e58dd808dbd5fa0aa3a4ffc5e739"   # 0.4.2-sm60 (built as 0.4.2-rc3-sm60); not yet measured with this model
 
 [run]
 alias       = "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB"
@@ -138,15 +138,15 @@ GGML_CUDA_SM86_GDN_COLS         = "8"
 GGML_CUDA_FATTN_TILE_OCC1       = "1"
 
 [receipt]
-source  = "The research build's numbers: the goal campaign's judge, on a source build of this engine's champion commit (champion 7), on one P100. engine-v0.4.0's published image has not been measured with this model yet."
-summary = "Decode about 28.5 tok/s after a 512-token prompt and 25.5 tok/s after 32,000; prefill about 240 tok/s on a cold 4,096-token prompt. A 32K context in 14,151 MiB. No speculative decoding in this recipe."
-decode_tps  = { short = 28.52, ctx_32k = 25.45 }
-prefill_tps = { ctx_4k = 239.89 }
+source  = "The research build's numbers: the prefill hill climb's judge, on a source build of this engine's champion commit (champion 37, stacked on the decode hill climb's champion 19), on one P100. engine-v0.4.2's published image has not been measured with this model yet."
+summary = "Decode about 50.7 tok/s after a 512-token prompt and 45.3 tok/s after 32,000; prefill about 598 tok/s on a cold 4,096-token prompt (TTFT 6.85 s). A 32K context with 530 MiB free (under 15,800 MiB). No speculative decoding in this recipe."
+decode_tps  = { short = 50.66, ctx_32k = 45.28 }
+prefill_tps = { ctx_4k = 597.98 }
 notes = [
-  "short / ctx_32k: the median of 3 and of 2 greedy replies of 128 tokens, after a cold 512- / 32,000-token prompt, timed by the client. Unlike the other recipes, short here is after 512 tokens, not 4,096.",
-  "ctx_4k prefill: a cold 4,096-token prompt.",
-  "Peak card memory 14,151 MiB at a 32,768-token context.",
-  "Against the pack's own float32 reference: mean KL 1.09e-4 and top-1 agreement 99.67% on LookAtMyQuant's four reference prompts, and 4 of 4 greedy chat replies of 64 tokens that match the reference's (equal to the end, or a first difference only at a near-tie).",
+  "short / ctx_32k: the median of 3 and of 2 greedy replies of 128 tokens, after a cold 512- / 32,000-token prompt, timed by the client (geometric mean 47.87 tok/s, up from 26.95 tok/s before the decode hill climb). Unlike the other recipes, short here is after 512 tokens, not 4,096.",
+  "ctx_4k prefill: a cold 4,096-token prompt (TTFT 6.85 s, up from 239.6 tok/s / 17.09 s before the prefill hill climb across 36 confirmed champions).",
+  "At least 530 MiB card memory free at a 32,768-token context (within the 15,800 MiB peak cap).",
+  "Against the pack's own float32 reference: 100% greedy match (4 of 4 public greedy chats and held-out checks) within the KL and top-1 guards (kl_mean <= 0.001, top1_pct >= 98.5%, decode_kl_mean <= 0.001).",
   "The prepare step (python3 and numpy in the engine image, a few seconds) runs before each serve and writes a small GGUF that names the pack's arrays; the engine memory-maps the pack's files in place.",
   "--jinja is not part of the measured configuration; it only applies the chat template for /v1/chat/completions. The judge scored its chat prompts with its own logits tool, not through /v1/chat/completions. The chat template has a thinking channel and sets a thinking effort of 0.9 unless it is given reasoning_effort; how /v1/chat/completions shows the thinking was not checked on this engine.",
 ]

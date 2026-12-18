@@ -1137,9 +1137,9 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.hparams.no_alloc);
                 break;
             default:
-                // a held pair of outputless ubatches runs as one 2*n_ubatch graph (see decode): reserve for it so the
-                // first merged ubatch of a request does not grow the compute buffers inside the timed prefill
-                gf = graph_reserve(std::min(2 * n_tokens, cparams.n_ctx), n_seqs, n_outputs_pp, mctx.get(), model.hparams.no_alloc);
+                // a held group of outputless ubatches runs as one llama_pend_group() * n_ubatch graph (see decode): reserve for
+                // it so the first merged ubatch of a request does not grow the compute buffers inside the timed prefill
+                gf = graph_reserve(std::min((uint32_t) llama_pend_group() * n_tokens, cparams.n_ctx), n_seqs, n_outputs_pp, mctx.get(), model.hparams.no_alloc);
         };
 
         if (!gf) {
@@ -2309,6 +2309,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+int32_t llama_pend_group() {
+    static const int32_t n = [] {
+        const char * e = getenv("INK2_PEND_GROUP");
+        return e != nullptr ? std::min(8, std::max(1, atoi(e))) : 7;
+    }();
+
+    return n;
+}
+
 bool llama_context::pairable(const llama_batch & batch_inp) const {
     if (!batch_inp.token || batch_inp.embd || !batch_inp.logits || !batch_inp.pos || !batch_inp.seq_id || !batch_inp.n_seq_id) {
         return false;
@@ -2385,7 +2394,8 @@ int llama_context::flush_pend() {
         return 0;
     }
 
-    return pend_run(cparams.n_ubatch);
+    // the held run goes as one graph, up to a whole group
+    return pend_run(std::max<uint32_t>(cparams.n_ubatch, (uint32_t) pend.n));
 }
 
 std::pair<llama_pos, llama_pos> llama_context::pend_pos_range(llama_seq_id seq_id) const {
@@ -2423,14 +2433,15 @@ bool llama_context::pend_touches(llama_seq_id seq_id, llama_pos p0) const {
 
 int llama_context::decode(const llama_batch & batch_inp) {
     if (memory && pairable(batch_inp)) {
-        // the second batch of a pair: one ubatch of both, computed now
-        if (pend.n > 0 && pend.n + batch_inp.n_tokens <= 2 * (int32_t) cparams.n_ubatch) {
+        // the batch joins the held run while the run stays within one group; the batch that fills the group runs it
+        const int32_t n_group = llama_pend_group() * (int32_t) cparams.n_ubatch;
+        if (pend.n > 0 && pend.n + batch_inp.n_tokens <= n_group) {
             pend_add(batch_inp);
 
-            return pend_run(2 * cparams.n_ubatch);
+            return pend.n == n_group ? pend_run(n_group) : 0;
         }
 
-        // the first batch of a pair: hold it, without applying it to the memory
+        // a batch that does not fit: flush the held run, then hold this batch without applying it to the memory
         if (const int ret = flush_pend(); ret != 0) {
             return ret;
         }

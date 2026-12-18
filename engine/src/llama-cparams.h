@@ -7,6 +7,11 @@
 
 #define LLAMA_MAX_SEQ 256
 
+// outputless ubatches that decode holds and runs as one graph (llama_context::decode): the group holds this many
+// ubatches of n_ubatch tokens. The default is 7 (one 3584-row graph for a 4K prompt's first seven ubatches);
+// INK2_PEND_GROUP overrides it for A/B runs.
+int32_t llama_pend_group();
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence

@@ -1132,6 +1132,46 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// Live-chunk bitmap behind the KV_max table: after the ne_KV_max upper bounds, tile t (t = sequence*gridDim.x + jt) owns n_words
+// words, and bit c of the words is set when some query row of the tile sees a key of the 64-key chunk c. A chunk that no row
+// sees adds exactly zero to the tile's online softmax (exp(-inf) = 0 and the running maximum does not move), so the tile loop
+// may step over it. One warp per tile; the chunks are scanned up to the KV_max bound and the bits above it stay zero.
+template <int ncols1>
+__launch_bounds__(WARP_SIZE, 1)
+static __global__ void flash_attn_mask_to_live_chunks(
+        const half2 * mask_ptr, const int * KV_max_ptr, int * live_ptr, const int n_words, const int64_t s31, const int64_t s33) {
+    const int ne31     = gridDim.x;
+    const int tid      = threadIdx.x;
+    const int sequence = blockIdx.y;
+    const int jt       = blockIdx.x;
+
+    const int t = sequence*ne31 + jt;
+    const half2 * GGML_CUDA_RESTRICT mask = mask_ptr + sequence*s33 + jt*ncols1*s31;
+    int         * GGML_CUDA_RESTRICT live = live_ptr + t*n_words;
+    const int top = KV_max_ptr[t] / 64; // chunks at or above this index hold no visible key
+
+    for (int w = 0; w < n_words; ++w) {
+        int word = 0;
+#pragma unroll
+        for (int b = 0; b < 32; ++b) {
+            const int c = 32*w + b;
+            if (c < top) {
+                int all_inf = 1;
+#pragma unroll
+                for (int j = 0; j < ncols1; ++j) {
+                    const float2 tmp = __half22float2(mask[j*s31 + 32*c + tid]);
+                    all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
+                }
+                all_inf = warp_reduce_all(all_inf);
+                word |= (all_inf ? 0 : 1) << b;
+            }
+        }
+        if (tid == 0) {
+            live[w] = word;
+        }
+    }
+}
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t n_kv_max, cudaStream_t stream);
 
@@ -1590,7 +1630,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (!use_sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (!use_sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 64 || Q->ne[3] > 1)) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1599,10 +1639,17 @@ void launch_fattn(
 
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
         const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
-        KV_max.alloc(ne_KV_max);
+        // The live-chunk bitmap (64-key chunks, 32 per word) follows the ne_KV_max upper bounds.
+        const int n_words = (int(K->ne[1] / 64) + 31) / 32;
+        KV_max.alloc(ne_KV_max*(1 + n_words));
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
             (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+
+        ggml_cuda_kernel_launch_params launch_params_live = ggml_cuda_kernel_launch_params(blocks_num_KV_max, dim3(warp_size, 1, 1), 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_mask_to_live_chunks<ncols1>, launch_params_live,
+            (const half2 *) mask->data, KV_max.ptr, KV_max.ptr + ne_KV_max, n_words, s31, s33);
         CUDA_CHECK(cudaGetLastError());
     }
 

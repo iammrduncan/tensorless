@@ -1580,6 +1580,12 @@ struct ggml_backend_cuda_context {
         size_t              size = 0;            // quantized bytes
         int64_t             ne10_padded = 0;     // layout keys
         ggml_type           type = GGML_TYPE_COUNT;
+        // The sm_60 Q2_0 staged layout of the same q8_1 data (mmvq-q2-sm60.cu, 3+ columns): built by the quantize
+        // or by a pre-pass once per cached src1, read by every Q2_0 matmul that consumes it. Valid only with this entry.
+        char *              q2s_ptr   = nullptr;
+        size_t              q2s_cap   = 0;
+        int                 q2s_dev   = -1;
+        bool                q2s_valid = false;
         std::vector<retired_buf> retired;        // outgrown buffers, freed at teardown (captured graphs may still use them)
     } q8_cache;
 
@@ -1624,6 +1630,7 @@ struct ggml_backend_cuda_context {
     struct {
         int64_t elem_chain    = 0;   // elementwise chains launched (ggml_cuda_fuse_elem_chain)
         int64_t q8_cache_hits = 0;   // mmvq shared-quantize cache hits
+        int64_t q2s_stage_hits = 0;  // Q2_0 GEMVs that reused a cached staged layout (no pre-pass launch)
         int64_t fused_add     = 0;   // tuned multi-ADD runs (ggml_cuda_op_fused_add)
         int64_t fused_mul     = 0;   // tuned multi-MUL runs (ggml_cuda_op_fused_mul)
     } fusion_stats;

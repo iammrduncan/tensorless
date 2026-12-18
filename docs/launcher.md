@@ -8,7 +8,7 @@ tensorless run iamMrDuncan/Qwen3.8-27B-PN3-GGUF
 
 It detects the card, picks the model's recipe for that card, pulls the engine image by digest, downloads the model at its pinned revision into the Hugging Face cache and checks its sha256, then starts an OpenAI-compatible `llama-server` in a podman or docker container. The launcher holds no inference code. How the launcher, recipes and images fit together is in [design.md](design.md).
 
-**Status:** v0.4.1. Three built-in recipes are released: `tensorless run iamMrDuncan/Qwen3.8-27B-PN3-GGUF`, `tensorless run iamMrDuncan/Qwen3.8-27B-UD-IQ3_XXS-Q3Floor-GGUF` and `tensorless run unsloth/North-Mini-Code-1.0-GGUF` need no extra flags. The fourth, `shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB`, is a draft: the first model that is a pack of files rather than one GGUF. A draft recipe needs `--allow-draft`, and a recipe that still has placeholder values is refused even with it; `tensorless models` marks those "unpublished".
+**Status:** v0.4.2. Three built-in recipes are released: `tensorless run iamMrDuncan/Qwen3.8-27B-PN3-GGUF`, `tensorless run iamMrDuncan/Qwen3.8-27B-UD-IQ3_XXS-Q3Floor-GGUF` and `tensorless run unsloth/North-Mini-Code-1.0-GGUF` need no extra flags (they stay pinned on `engine-v0.4.1` until `engine-v0.4.2` is gated on a P100). The fourth, `shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB`, is a draft on `engine-v0.4.2`: the first model that is a pack of files rather than one GGUF. A draft recipe needs `--allow-draft`, and a recipe that still has placeholder values is refused even with it; `tensorless models` marks those "unpublished".
 
 ## Install
 

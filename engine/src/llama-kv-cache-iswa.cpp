@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-batch.h"
+#include "llama-cparams.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -70,10 +71,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    // a decode call can pair two ubatches into one batch, so the window needs room for two of them:
-    // with room for one, a long prompt finds no free cells once the window is full, and the
-    // server goes on from a stale position
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + 2*n_ubatch), 256);
+    // a decode call can merge a group of ubatches into one batch (llama_pend_group), so the window needs room for all of
+    // them: with room for one, a long prompt finds no free cells once the window is full, and the server goes on from a
+    // stale position
+    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + llama_pend_group()*n_ubatch), 256);
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {

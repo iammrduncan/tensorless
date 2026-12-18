@@ -10944,6 +10944,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 248320, n, 5120, { 1, 1 }, { 1, 1 }));
     }
 
+    // The sm_60 Q2_0 HFMA2 GEMV (mmvq-q2-sm60.cu) takes K % 1024 == 0 at 1-8 columns; the generic
+    // cases above use K = 256 and miss it. Row counts off the 16-row block cover the clamped tail.
+    for (int64_t k : {1024, 5120, 6144, 17408}) {
+        for (int64_t n = 1; n <= 8; ++n) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_0, GGML_TYPE_F32, k == 1024 ? 37 : 64, n, k, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
     for (ggml_type type_a : {GGML_TYPE_Q8_CR, GGML_TYPE_Q5_CR, GGML_TYPE_Q6_CR}) {
         for (int64_t m : {1, 3, 4, 5, 7, 8, 9, 31, 32, 33}) {
             for (int64_t n : {1, 2}) {
@@ -12322,6 +12330,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Q2_0 decode / MTP-verify GEMV at Ternary-Bonsai-2.5-27B shapes (sm_60: mmvq-q2-sm60.cu)
+    for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{5120, 5120}, {6144, 5120}, {17408, 5120}, {5120, 17408}, {5120, 6144}, {248320, 5120}}) {
+        for (int64_t n : {1, 2, 3, 4, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_0, GGML_TYPE_F32, mk.first, n, mk.second, { 1, 1 }, { 1, 1 }));
+        }
+    }
 
     // elementwise chain vs the tuned multi-ADD kernel (GGML_CUDA_FUSE_CHAIN=0 to compare)
     test_cases.emplace_back(new test_elem_chain_fusion({4096, 64, 1, 1}, false, false, true));
