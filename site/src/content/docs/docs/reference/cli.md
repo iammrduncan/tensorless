@@ -278,7 +278,7 @@ Describes the launcher. It runs no external command and needs no GPU, driver, ru
 tensorless version
 ```
 
-Prints the version, the commit and the platform, for example `tensorless 0.4.1 (commit 8a0a93ce1b0d977ac06bba95e0b050d99bf179af), linux/amd64`. `tensorless --version` does the same. It takes no flags.
+Prints the version, the commit and the platform, for example `tensorless 0.4.2 (commit e6ab9eb6b3a415433b33429dfbda6b801c34fcaa), linux/amd64`. `tensorless --version` does the same. It takes no flags.
 
 ## help
 

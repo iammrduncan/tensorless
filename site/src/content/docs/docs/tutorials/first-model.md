@@ -37,7 +37,7 @@ You see:
 
 ```text
 Downloading tensorless 0.4.2 for linux-x86_64
-Checked sha256 c88a3fdd2814efee8670c87f16d3460adf56b6e2d156cdf95cef7333abc416ca
+Checked sha256 fad076149dc7e59a90fa525cb903c92db8d615d63113b9c7a9da305f47d9db02
 Installed /home/you/.local/bin/tensorless
 
 Next: check this machine, then run a model.
@@ -52,7 +52,7 @@ tensorless version
 ```
 
 ```text
-tensorless 0.4.1 (commit 8a0a93ce1b0d977ac06bba95e0b050d99bf179af), linux/amd64
+tensorless 0.4.2 (commit e6ab9eb6b3a415433b33429dfbda6b801c34fcaa), linux/amd64
 ```
 
 ## 2. Give podman the GPU
