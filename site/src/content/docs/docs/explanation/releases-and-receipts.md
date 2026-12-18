@@ -10,10 +10,10 @@ Every speed tensorless publishes comes with a receipt: what was measured, on wha
 
 ## One lineage, many images
 
-There is one engine, and it moves forward in releases: engine-v0.1.0, engine-v0.2.0, engine-v0.3.0, engine-v0.4.0, engine-v0.4.1, then the next. Each release is built once for each GPU architecture it supports, and each build is one container image:
+There is one engine, and it moves forward in releases: engine-v0.1.0, engine-v0.2.0, engine-v0.3.0, engine-v0.4.0, engine-v0.4.1, engine-v0.4.2, then the next. Each release is built once for each GPU architecture it supports, and each build is one container image:
 
 ```text
-ghcr.io/iammrduncan/tensorless-engine:0.4.1-sm60
+ghcr.io/iammrduncan/tensorless-engine:0.4.2-sm60
                                       └─┬─┘ └┬─┘
                               engine release  GPU architecture
 ```
@@ -45,7 +45,7 @@ engine-v0.1.0, engine-v0.2.0 and engine-v0.3.0 are each a single hill climb's ch
 
 Step 5 is the important one. A rebuild, even from the same source, can produce a different binary. Promoting the measured digest instead means the release is not "built the same way as what was measured": it *is* what was measured.
 
-For engine-v0.4.1, `0.4.1-rc1-sm60` and `0.4.1-sm60` are the same image, `sha256:c89e60b34a0f6098db20f2f2b43c78a93bb70192833cf7656b4a84ae8974346a`.
+For engine-v0.4.1, `0.4.1-rc1-sm60` and `0.4.1-sm60` are the same image, `sha256:c89e60b34a0f6098db20f2f2b43c78a93bb70192833cf7656b4a84ae8974346a`. For engine-v0.4.2, `0.4.2-rc3-sm60` and `0.4.2-sm60` are the same image, `sha256:3b7e32653b76edad4b08a48155cfb448a6d4e58dd808dbd5fa0aa3a4ffc5e739`.
 
 ## What the gate checks
 
@@ -66,6 +66,8 @@ engine-v0.3.0 came from a decode climb on a new model, North-Mini-Code-1.0, whos
 engine-v0.4.0 came from a goal campaign on a new model, Inkling-2-Mini, read in place from a pack of 63 files, whose judge held its output against the pack's own float32 reference. The owner kept that model out of this release's gate, so its recipe ships as a draft and moves to released in a later patch release, once its gate has run. The gate measured the three launch targets on the published image: North-Mini-Code-1.0 with engine-v0.3.0's full set of tests, and the Qwen3.8-27B models with `tensorless bench`. It found one change that reaches every model: the engine now makes the host thread sleep while it waits for the GPU (`blocking`), where engine-v0.3.0 let the CUDA driver choose (`auto`). That cost Qwen3.8-27B-PN3 about 1%, so the three recipes set `GGML_CUDA_SYNC_SCHED = "auto"` and were measured with it. One run of North-Mini-Code-1.0 also used 864 MiB more GPU memory after a chat turn that reused the prompt cache, for a reason not yet known; its receipt records it.
 
 engine-v0.4.1 came from a prefill climb on North-Mini-Code-1.0, whose judge timed a cold 4,096- and 32,768-token prompt and held decode, the teacher-forced output and the card's free memory against its starting point. Its seven changed files are CUDA code for prompt processing on sm_60, on by default, and the recipes did not change. Its gate measured the published image next to engine-v0.4.0's, for all three launch targets, on the same card and in the same hour. Every greedy reply was the same, byte for byte, on both images: three prompts for each model. North-Mini-Code-1.0's prefill was about 40% faster on a prompt of about 4,000 tokens and 22% faster at about 32,000, by the server's own timer, and its decode stayed within 0.5%. The Qwen3.8-27B models read the same on both images. Qwen3.8-27B-PN3's bench read about 1% below engine-v0.4.0's own gate on both images, so that difference comes from the card or the hour, not from the release. The step in GPU memory that engine-v0.4.0's gate recorded in North-Mini-Code-1.0's chat came on both images too, so it is not new in engine-v0.4.1.
+
+engine-v0.4.2 stacks four P100 campaigns onto engine-v0.4.1: Inkling-2-Mini decode and prefill hill climbs, and Ternary-Bonsai-2.5-27B `Q2_0` goal, decode and prefill campaigns (`engine/PROVENANCE.md`). Its published image (`0.4.2-sm60`, promoted from `0.4.2-rc3-sm60`) has not yet run the P100 release gate, so the three released launch targets stay pinned on engine-v0.4.1 (`0.4.1-sm60`) and only the Inkling-2-Mini draft moves to engine-v0.4.2.
 
 If a change helps one model and fails another's check, the design's answer is not to fork the engine. The failing model's recipe stays on the previous release, and the release notes record why.
 

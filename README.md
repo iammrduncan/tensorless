@@ -20,11 +20,14 @@ tensorless run iamMrDuncan/Qwen3.8-27B-PN3-GGUF
 
 The first target is the NVIDIA Tesla P100 (16 GB, sm_60), running Qwen3.8-27B-PN3: a 3-bit quantization of Qwen3.8-27B made for this card, served by a llama.cpp-based engine with kernels written for Pascal.
 
-**Status: v0.4.1 released.** The launcher, the engine image `0.4.1-sm60` and the models of all three launch targets are published, and the published image has been measured on a real P100 for each launch target. How the pieces fit together, and how engine releases are made, is in [docs/design.md](docs/design.md).
+**Status: v0.4.2 released.** The launcher, the engine image `0.4.2-sm60` and the models of all three launch targets are published. The three released launch targets stay pinned on `engine-v0.4.1` (`0.4.1-sm60`, measured on a real P100) until `0.4.2-sm60` is gated on a P100; the Inkling-2-Mini draft moves to `engine-v0.4.2`. How the pieces fit together, and how engine releases are made, is in [docs/design.md](docs/design.md).
 
-**New in v0.4.1: faster prompts for North-Mini-Code-1.0.** A prefill hill climb on one P100 took its prompt processing from 446 to 642 tok/s on a cold 4,096-token prompt, and from 335 to 434 tok/s on a 32,768-token one, with decode held where it was. On the published image, a cold 3,122-token prompt went from 434 to 600 tok/s against v0.4.0's image on the same card, with the same greedy text on the release check's prompts. The change is seven of the engine's CUDA files for sm_60, on by default: the recipes need no new setting. The three launch targets moved to engine-v0.4.1 with their settings unchanged, after the published image was measured with each of them ([receipts](docs/receipts/engine-v0.4.1/)). The Inkling-2-Mini draft stays on engine-v0.4.0.
+**New in v0.4.2: Inkling-2-Mini decode and prefill, and Ternary-Bonsai-2.5-27B `Q2_0` on one P100.** Four campaigns stacked onto `engine-v0.4.1` ([`engine/PROVENANCE.md`](engine/PROVENANCE.md)):
+- **Inkling-2-Mini:** a decode hill climb (18 confirmed improvements) took decode from 27.0 to 47.3 tok/s, and a prefill hill climb (36 confirmed improvements) took cold 4,096-token prefill from 240 to 598 tok/s (TTFT 17.1 s to 6.85 s) while decode rose to 47.9 tok/s (50.7 after 512 tokens, 45.3 after 32K) with 100% greedy match in the research builds. Its recipe stays a draft on `0.4.2-sm60` until the published image is measured on a P100 ([receipt draft](docs/receipts/engine-v0.4.2/Inkling-2-Mini-LookAtMyQuant-12.8GB-p100.md)).
+- **Ternary-Bonsai-2.5-27B (`Q2_0`):** exact-integer HFMA2 `Q2_0` `sm_60` GEMV, load-time fused Qwen3.5 decode projections, and `Q2_0` half2 prefill (research builds: MTP decode from 24.4 to 60.3 tok/s, cold 4,096-token prefill from 143 to 257 tok/s; no launcher recipe yet).
+- **Shared engine changes:** bitwise-equivalent 256-thread RMS norm for small decode batches, 256-byte per-thread CUDA stack reserve, and default `GGML_CUDA_SYNC_SCHED` changed from `blocking` to `spin`. The three released recipes stay on `engine-v0.4.1` (`0.4.1-sm60`, with `GGML_CUDA_SYNC_SCHED=auto`) until `engine-v0.4.2` is gated on a P100 ([receipts](docs/receipts/engine-v0.4.1/)).
 
-v0.4.0 added models that are more than one file: a recipe can name a pack, several files of a Hugging Face repository that the engine reads in place after a short prepare step ([recipe file](recipes/README.md#a-pack-instead-of-one-file)). The first such model, Inkling-2-Mini, is a draft recipe ([below](#launch-targets)). v0.3.0 added North-Mini-Code-1.0, whose decode hill climb took it from 49 to 80 tok/s after a 4,096-token prompt ([receipt](docs/receipts/engine-v0.3.0/North-Mini-Code-1.0-GGUF-p100.md)). v0.2.0 made Qwen3.8-27B-PN3's prompts faster: from 121 to 200 tok/s on a 4,100-token prompt ([receipt](docs/receipts/engine-v0.2.0/Qwen3.8-27B-PN3-GGUF-p100.md)).
+v0.4.1 made North-Mini-Code-1.0's prompts faster: from 446 to 642 tok/s on a cold 4,096-token prompt, and from 434 to 600 tok/s on the published image ([receipts](docs/receipts/engine-v0.4.1/)). v0.4.0 added models that are more than one file: a recipe can name a pack, several files of a Hugging Face repository that the engine reads in place after a short prepare step ([recipe file](recipes/README.md#a-pack-instead-of-one-file)). v0.3.0 added North-Mini-Code-1.0, whose decode hill climb took it from 49 to 80 tok/s after a 4,096-token prompt ([receipt](docs/receipts/engine-v0.3.0/North-Mini-Code-1.0-GGUF-p100.md)). v0.2.0 made Qwen3.8-27B-PN3's prompts faster: from 121 to 200 tok/s on a 4,100-token prompt ([receipt](docs/receipts/engine-v0.2.0/Qwen3.8-27B-PN3-GGUF-p100.md)).
 
 ## Launch targets
 
@@ -35,7 +38,7 @@ Copy a command and run it. Each one is a recipe: the engine image, model file an
 | `tensorless run iamMrDuncan/Qwen3.8-27B-PN3-GGUF` | 1× Tesla P100 16 GB | 30.4 | 200 | – |
 | `tensorless run iamMrDuncan/Qwen3.8-27B-UD-IQ3_XXS-Q3Floor-GGUF` | 1× Tesla P100 16 GB | 26.5 | – | 24.5 |
 | `tensorless run unsloth/North-Mini-Code-1.0-GGUF` | 1× Tesla P100 16 GB | 79.8 | 642 | 66.1 |
-| `tensorless run shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB --allow-draft` (draft) | 1× Tesla P100 16 GB | 28.5 | 240 | 25.5 |
+| `tensorless run shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB --allow-draft` (draft) | 1× Tesla P100 16 GB | 50.7 | 598 | 45.3 |
 
 Card is how many cards and which: every launch target today runs on one. Tokens a second, greedy, from each recipe's `[receipt]`. Decode is measured after a short prompt (North-Mini-Code-1.0: 4,096 tokens), prefill on a cold prompt of about 4,000 tokens, and decode at 32K after a 32K prompt. – means not measured yet. A draft has not yet passed the release gate on its published image. The measurements in full, and the published image's own, are in [docs/receipts/](docs/receipts/) and on [Launch targets](https://tensorless.dev/docs/reference/launch-targets/). `tensorless models` lists the recipes your launcher knows.
 
@@ -52,7 +55,7 @@ You need:
 sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 
 # the launcher: a single static binary
-V=0.4.1
+V=0.4.2
 curl -fLO https://github.com/iammrduncan/tensorless/releases/download/v$V/tensorless-$V-linux-x86_64.tar.gz
 curl -fLO https://github.com/iammrduncan/tensorless/releases/download/v$V/tensorless-$V-linux-x86_64.tar.gz.sha256
 sha256sum -c tensorless-$V-linux-x86_64.tar.gz.sha256 && tar -xzf tensorless-$V-linux-x86_64.tar.gz

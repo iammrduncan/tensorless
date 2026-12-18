@@ -4,7 +4,7 @@
 import { recipes, release } from "../../release.mjs";
 
 const r = recipes.find((x) => x.model.name === "pn3");
-const digest = release.digest.replace("sha256:", "");
+const digest = release.releasedDigest.replace("sha256:", "");
 const lines: [string, string][] = [
   ["center", "TENSORLESS BENCH"],
   ["center", "2026-11-27 · ONE TESLA P100-PCIE-16GB"],
@@ -41,8 +41,8 @@ const bars = [...digest.slice(0, 40)].map((c) => 1 + (parseInt(c, 16) % 4));
       <h2 id="receipt-title" class="h2" data-reveal>Every release comes with a receipt.</h2>
       <p class="lede" data-reveal>
         Before a recipe is marked released, its exact image runs on a real P100 and <code>tensorless bench</code> measures it.
-        This is the receipt of v0.4.1's main target. The digest it measured is the digest the recipe pins, promoted without a
-        rebuild.
+        This is the receipt of the main launch target on <code>engine-v0.4.1</code> (which the three released recipes stay
+        pinned on in v{release.launcher}). The digest it measured is the digest the recipe pins, promoted without a rebuild.
       </p>
       <p class="lede" data-reveal>
         The engine itself came out of automated hill climbs, with every step checked against the model's starting numerics.

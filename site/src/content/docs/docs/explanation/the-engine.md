@@ -6,7 +6,7 @@ sidebar:
   order: 3
 ---
 
-The tensorless engine is a fork of llama.cpp, several forks deep, with kernels written for the Tesla P100. This page explains where it came from, what it adds, and how it was tuned by four automated hill climbs: one took a model's decode from 7.74 to about 30 tokens per second, the next took its prefill from 121 to 200, the third took another model's decode after a 4,096-token prompt from 49 to 80, and the fourth took that model's prefill on a 4,096-token prompt from 446 to 642.
+The tensorless engine is a fork of llama.cpp, several forks deep, with kernels written for the Tesla P100. This page explains where it came from, what it adds, and how it was tuned by automated hill climbs and goal campaigns across Qwen3.8-27B-PN3, North-Mini-Code-1.0, Inkling-2-Mini and Ternary-Bonsai-2.5-27B.
 
 ## The lineage
 
@@ -14,7 +14,7 @@ The tensorless engine is a fork of llama.cpp, several forks deep, with kernels w
 flowchart LR
     A["llama.cpp / ggml<br/>ggml-org"] --> B["llama-cpp-turboquant<br/>TheTom"]
     B --> C["llamAmpere<br/>JakeATX, 2cb16936"]
-    C --> D["tensorless engine<br/>engine-v0.4.1"]
+    C --> D["tensorless engine<br/>engine-v0.4.2"]
 ```
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** is the foundation: the GGUF format, the quantization types, `llama-server` and the CUDA backend.
@@ -25,15 +25,16 @@ All three are MIT-licensed, and their notices travel with the engine. tensorless
 
 ## What the fork adds
 
-Compared with its upstream base, the engine at engine-v0.2.0 changed 64 files, engine-v0.3.0 changed 18 more from there, engine-v0.4.0 changed 41 more, 17 of them new, and engine-v0.4.1 changes 7 more. The main additions, listed in [`engine/PROVENANCE.md`](https://github.com/iammrduncan/tensorless/blob/main/engine/PROVENANCE.md):
+Compared with its upstream base, the engine at engine-v0.2.0 changed 64 files, engine-v0.3.0 changed 18 more from there, engine-v0.4.0 changed 41 more, 17 of them new, engine-v0.4.1 changed 7 more, and engine-v0.4.2 changes 43 more, 9 of them new. The main additions, listed in [`engine/PROVENANCE.md`](https://github.com/iammrduncan/tensorless/blob/main/engine/PROVENANCE.md):
 
 - **P100 decode kernels.** Split-KV flash-decoding attention over a q4_0 KV cache, quantized GEMVs for `sm_60` (including an IQ3_XXS kernel that decodes through an fp16 table), Q3_K, Q4_K and Q6_K kernels, an output-head kernel, prefill dequantization and chunked GEMM, and fused norms.
 - **The PN weight types,** `pn3t` and `pn4t`, with a CPU reference decoder, CUDA dequantization and `sm_60` GEMV kernels. See [Why a P100-native weight format](pn-format.md).
 - **The PN prefill path,** new in engine-v0.2.0: GEMM kernels for a prompt's batched products of PN weights, in place of dequantize-to-fp32 plus cuBLAS SGEMM. See [The prefill climb](#the-prefill-climb).
 - **Decode paths for North-Mini-Code-1.0,** new in engine-v0.3.0: one-token attention over a q8_0 KV cache, Q6_K, IQ2_S and IQ3_S GEMVs for its attention and its experts, and fusions for its mixture-of-experts layers. See [The North-Mini-Code climb](#the-north-mini-code-climb).
 - **Inkling-2-Mini, read in place,** new in engine-v0.4.0: Thinking Machines' Inkling-2-Mini (`inkling2_loop`) from LookAtMyQuant's pack of 63 files, with the pack's trellis, Lloyd-Max and NVFP4 decoders for the CPU and for `sm_60`, flash attention with an indexed relative-position bias, and a prepare step that writes a small GGUF naming the pack's arrays. See [The Inkling-2-Mini campaign](#the-inkling-2-mini-campaign).
-- **A host sync schedule,** new in engine-v0.4.0: `GGML_CUDA_SYNC_SCHED` sets how the host waits for the GPU. Its default, `blocking`, differs from engine-v0.3.0's driver default, `auto`, which the released recipes keep ([Engine switches](../reference/engine-switches.md#the-host-sync-schedule)).
+- **A host sync schedule,** new in engine-v0.4.0: `GGML_CUDA_SYNC_SCHED` sets how the host waits for the GPU. Its unset default was `blocking` in engine-v0.4.0 and engine-v0.4.1, and is `spin` in engine-v0.4.2; the released recipes keep `auto` ([Engine switches](../reference/engine-switches.md#the-host-sync-schedule)).
 - **Prefill paths for North-Mini-Code-1.0,** new in engine-v0.4.1: a smaller MMQ tile for its IQ2_S and IQ3_S experts on `sm_60`, expert MMQ launched only for the tiles that hold tokens, MMQ dot kernels specialised by a warp's number of active columns and built from 16-bit multiply-adds where `sm_60` has no DP4A instruction, and more registers for the many-query flash-attention tile at head size 128. See [The North-Mini-Code prefill climb](#the-north-mini-code-prefill-climb).
+- **Inkling-2-Mini decode and prefill, and Ternary-Bonsai-2.5-27B `Q2_0`,** new in engine-v0.4.2: one-query indexed-bias decode flash attention, fp16-table trellis and packed decode GEMVs, templated Hadamard rotations, tiled fp16 HFMA2 prefill cores, live-chunk flash-attention masks, exact-integer HFMA2 `Q2_0` `sm_60` GEMV, load-time fused Qwen3.5 decode projections, `Q2_0` half2 prefill, and a bitwise-equivalent 256-thread RMS norm for small decode batches. See [The Inkling-2-Mini and Bonsai climbs](#the-inkling-2-mini-and-bonsai-climbs).
 - **Tools for checking it:** a teacher-forced logits tool and golden tests for the PN format.
 
 The P100 kernels for standard weight types are opt-in. An environment variable such as `GGML_CUDA_FATTN_SM60=1` switches one on, and the recipe sets exactly the switches that were measured. The PN kernels, the prefill path included, run whenever a tensor is `pn3t` or `pn4t`, North-Mini-Code-1.0's decode and prefill paths are on by default, and a few exact changes, such as the IQ2 shared-memory codebook, are on by default on sm_60. The [engine switches reference](../reference/engine-switches.md) lists them.
@@ -107,7 +108,7 @@ A goal campaign works toward a set of goals instead of one number. This one had 
 | Prefill, a cold 4,096-token prompt | 239.89 tok/s |
 | Peak card memory at a 32,768-token context | 14,151 MiB |
 
-These are the research build's numbers. engine-v0.4.0's published image has not been measured with this model yet, so its recipe is a draft, in v0.4.0 and in v0.4.1 ([Launch targets](../reference/launch-targets.md#draft-in-v041-inkling-2-mini)).
+These are the research build's numbers. Its recipe is a draft, updated to engine-v0.4.2 after its decode and prefill climbs ([Launch targets](../reference/launch-targets.md#draft-in-v042-inkling-2-mini)).
 
 ### The North-Mini-Code prefill climb
 
@@ -123,6 +124,17 @@ The fourth climb went back to North-Mini-Code-1.0, this time for its prompts. It
 | The climb's decode metric, at the start and at the end | 72.84 and 72.70 tok/s |
 
 The gains came from a smaller MMQ tile for the experts' IQ2_S and IQ3_S weights, from launching the experts' MMQ only for the tiles that hold tokens, from MMQ dot kernels with no branch on the column, built from 16-bit multiply-adds because the P100 has no DP4A instruction, and from letting the flash-attention tile at head size 128 use more registers. Each keeps the order of the arithmetic. This climb's guards were its own: decode no more than 1% below the starting point and sampled decode no more than 3%, mean KL divergence to the starting point's output at most 0.005 nat, the same top token at 97.5% or more of positions, and the card's free memory. Its sixth gain, a skip of fully masked key chunks in the flash-attention tile, is not in the last champion, so engine-v0.4.1 does not have it.
+
+### The Inkling-2-Mini and Bonsai climbs
+
+Four campaigns produced engine-v0.4.2 on top of engine-v0.4.1 ([`engine/PROVENANCE.md`](https://github.com/iammrduncan/tensorless/blob/main/engine/PROVENANCE.md)):
+
+- **Inkling-2-Mini decode** (102 submissions, 18 confirmed improvements): decode from 26.95 to 47.33 tok/s (+76.7%: 49.98 after 512 tokens, 44.80 after 32,000), prefill held at 239.6 tok/s, 100% greedy match.
+- **Inkling-2-Mini prefill** (281 submissions, 36 confirmed improvements): cold 4,096-token prefill from 239.6 to 597.98 tok/s (2.49×, TTFT 17.09 s to 6.85 s), decode rose to 47.87 tok/s (50.66 after 512 tokens, 45.28 after 32,000), 100% greedy match, 530 MiB free at 32K.
+- **Ternary-Bonsai-2.5-27B `Q2_0` goal + decode** (all 7 goals met, then 32 submissions, 6 confirmed improvements): MTP decode from stock 24.42 to 59.83 tok/s (2.45× stock; plain decode 35.54 tok/s), draft acceptance 68.1%, 100% greedy match.
+- **Ternary-Bonsai-2.5-27B `Q2_0` prefill** (39 submissions, 2 confirmed improvements): cold 4,096-token prefill from 143.4 to 256.71 tok/s (1.79×, TTFT 28.56 s to 15.96 s), MTP decode 60.27 tok/s, plain decode 35.16 tok/s, free memory at 64K improved from 2,174 to 2,454 MiB.
+
+All of these numbers are the research builds' judge results. The published `0.4.2-sm60` image has not yet been gated on a P100, so the three released launch targets stay on `engine-v0.4.1` and only the Inkling-2-Mini draft moves to `engine-v0.4.2`.
 
 ### What the guards held
 

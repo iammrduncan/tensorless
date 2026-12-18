@@ -36,7 +36,7 @@ curl -fsSL https://tensorless.dev/install.sh | sh
 You see:
 
 ```text
-Downloading tensorless 0.4.1 for linux-x86_64
+Downloading tensorless 0.4.2 for linux-x86_64
 Checked sha256 c88a3fdd2814efee8670c87f16d3460adf56b6e2d156cdf95cef7333abc416ca
 Installed /home/you/.local/bin/tensorless
 

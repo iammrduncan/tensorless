@@ -17,8 +17,9 @@ License obligations for the code tensorless ships are in [NOTICE](NOTICE), [THIR
 ## Models and quantizations
 
 - **The Qwen team (Alibaba): [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B).** The base model of the two Qwen3.8-27B launch targets. Apache-2.0.
-- **[Thinking Machines](https://huggingface.co/thinkingmachines): [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini).** The model of the Inkling-2-Mini recipe, a draft for engine-v0.4.0, and of the goal campaign behind that engine. Apache-2.0.
+- **[Thinking Machines](https://huggingface.co/thinkingmachines): [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini).** The model of the Inkling-2-Mini recipe, a draft for engine-v0.4.0 through engine-v0.4.2, and of the goal, decode and prefill campaigns behind them. Apache-2.0.
 - **ShinMegamiBoson: [shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB).** The 12.8 GB LookAtMyQuant pack that recipe runs, unmodified and read in place. Apache-2.0.
+- **[Prism ML](https://huggingface.co/prism-ml): [Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml) and [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp).** The ternary `Q2_0` model of the goal, decode and prefill campaigns behind engine-v0.4.2's `sm_60` `Q2_0` kernels (weights Apache-2.0; upstream runtime code MIT).
 - **[CohereLabs](https://huggingface.co/CohereLabs): [North-Mini-Code-1.0](https://huggingface.co/CohereLabs/North-Mini-Code-1.0).** The model of the North-Mini-Code-1.0 launch target, and of the decode hill climb behind engine-v0.3.0. Apache-2.0.
 - **[Unsloth](https://huggingface.co/unsloth): [unsloth/North-Mini-Code-1.0-GGUF](https://huggingface.co/unsloth/North-Mini-Code-1.0-GGUF).** The UD-IQ3_XXS file that launch target runs, unmodified. Apache-2.0.
 - **[Unsloth](https://huggingface.co/unsloth): [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF).** Qwen3.8-27B-UD-IQ3_XXS-Q3Floor is mostly their work:
@@ -39,6 +40,7 @@ License obligations for the code tensorless ships are in [NOTICE](NOTICE), [THIR
 - **[Joe11221/p100-llama-cpp](https://github.com/Joe11221/p100-llama-cpp):** P100 issue-rate measurements (packed half2, fp32, emulated int8).
 - **[Kmic-68/llama.cpp](https://github.com/Kmic-68/llama.cpp):** P100 optimization patches and a detailed optimization log, including the blocked fp16 cuBLAS algorithm for prefill, GEMM-based flash attention and head-256 GQA attention.
 - **[hma02/cublasHgemm-P100](https://github.com/hma02/cublasHgemm-P100):** HGEMM and SGEMM rates on the P100.
+- **[Megla123/Scream-P100](https://github.com/Megla123/Scream-P100)** (MIT) and **[KaneQuah/p100-optimization-q8](https://github.com/KaneQuah/p100-optimization-q8)** (MIT): ideas for shared-memory activation padding in packed expert GEMVs and single-launch multi-matrix decode behind engine-v0.4.2's Inkling-2-Mini decode kernels (no code copied).
 - **P100 owners who posted numbers:** on r/LocalLLM, a [thread of P100 owners' token rates](https://www.reddit.com/r/LocalLLM/comments/1vwvng2/tesla_p100_folks_whats_your_tps/) and a [P40 vs P100 vs V100 comparison on Qwen3.8](https://www.reddit.com/r/LocalLLM/comments/1w41178/the_lost_world_p40_vs_p100_vs_v100_in_qwen_38/). Also the llama.cpp issue on [SM60 accumulation](https://github.com/ggml-org/llama.cpp/issues/25593).
 
 ## Engines and projects we learned from
@@ -60,7 +62,8 @@ License obligations for the code tensorless ships are in [NOTICE](NOTICE), [THIR
   - the CUDA graphs work ([#6766](https://github.com/ggml-org/llama.cpp/pull/6766));
   - the KV-cache quantization KLD tables ([discussion #23470](https://github.com/ggml-org/llama.cpp/discussions/23470));
   - the design of the Inkling-2 graphs (`src/models/inkling2.cpp`, `inkling2-loop.cpp`): slot numbering, the depth mix, message gates, convolutions with recurrent state and the sink folded into the bias table, which the engine's `inkling2_loop` follows (MIT);
-  - flash attention with an indexed bias ([#32740](https://github.com/ggml-org/llama.cpp/pull/32740)), whose contract (an F32 bias table and an I32 index) the engine's `ggml_flash_attn_ext_add_indexed_bias` implements for the CPU and for `sm_60` (MIT).
+  - flash attention with an indexed bias ([#32740](https://github.com/ggml-org/llama.cpp/pull/32740)), whose contract (an F32 bias table and an I32 index) the engine's `ggml_flash_attn_ext_add_indexed_bias` implements for the CPU and for `sm_60` (MIT);
+  - skipping redundant per-layer recurrent-state gathers on single-sequence decode ([issue #28841](https://github.com/ggml-org/llama.cpp/issues/28841), [#30139](https://github.com/ggml-org/llama.cpp/pull/30139), MIT), which shaped engine-v0.4.2's `ink2_rs_identity` path.
 
 ## Papers
 
