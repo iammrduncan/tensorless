@@ -474,10 +474,16 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
                     const int j = j0*(cpy_ne/2) + (stride_j == warp_size ? threadIdx.x : threadIdx.x % stride_j)*(cpy_ne/2);
 
-                    const half2 zero[cpy_ne/2] = {{0.0f, 0.0f}};
+                    // the out-of-bounds zeros are written into the registers: a zero array addressed here sat in local memory
                     __align__(16) half2 tmp_h2[cpy_ne/2];
-                    ggml_cuda_memcpy_1<sizeof(tmp_h2)>(
-                        tmp_h2, !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
+                    if (!oob_check || i < i_sup) {
+                        ggml_cuda_memcpy_1<sizeof(tmp_h2)>(tmp_h2, KV + i*stride_KV + j);
+                    } else {
+#pragma unroll
+                        for (int l = 0; l < cpy_ne/2; ++l) {
+                            tmp_h2[l] = __float2half2_rn(0.0f);
+                        }
+                    }
 
                     __align__(16) float2 tmp_f2[cpy_ne/2];
 #pragma unroll
@@ -703,17 +709,75 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
 
-    // KQ = K @ Q matrix multiplication:
+    // Indexed bias and mask of this tile's scores. The index loads depend on nothing computed here, so they are issued
+    // before the KQ product. The table and mask loads need the index, so they are issued after the product's first chunk,
+    // where their latency hides behind the rest of the product. Same values, same expressions as the reads they replace.
     constexpr int nbatch_K_last = DKQ % nbatch_K;
+    constexpr bool bias_in_loop = DKQ - nbatch_K_last > 0;
+    constexpr int n_bias = nbatch_fa/(np*warp_size) * cpw;
+    int   bias_idx[n_bias] = {0};
+    float bias_val[n_bias] = {0.0f};
+    half  mask_val[n_bias] = {};
+    if (ibias.table) {
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
+#pragma unroll
+            for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
+                const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
+                if (!oob_check || i_KQ < k_VKQ_sup) {
+                    bias_idx[(i_KQ_0/(np*warp_size))*cpw + jc0] = ibias.idx[(q_base + j)*ibias.s_idx + k_VKQ_0 + i_KQ];
+                }
+            }
+        }
+    }
+    auto load_bias_mask = [&]() {
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            const int jc   = jc0 + (threadIdx.y / np)*cpw;
+            const int j    = fastmodulo(col_Q_0 + jc/ncols2, ne01);
+            const int jq   = q_base + j;
+            const int head = head0 + jc % ncols2;
+#pragma unroll
+            for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
+                const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
+                const int ib   = (i_KQ_0/(np*warp_size))*cpw + jc0;
+                if (!oob_check || i_KQ < k_VKQ_sup) {
+                    if (ibias.table) {
+                        // Indexed bias, added in F32 to the F16 mask value (ggml_flash_attn_ext_add_indexed_bias).
+                        bias_val[ib] = ibias.table[jq*ibias.s_q + head*ibias.s_head + bias_idx[ib]];
+                    }
+                    if (ncols2 > 1 || mask) {
+                        mask_val[ib] = mask[j*stride_mask + k_VKQ_0 + i_KQ];
+                    }
+                }
+            }
+        }
+    };
+
+    // Wide (ncols1 >= 32) instances issue the table and mask gathers here, before the KQ product; narrow instances keep
+    // the schedule above. Either way each value is read by the same expression, so the logits do not change.
+    constexpr bool early_gather = ncols1 >= 32;
+    if constexpr (early_gather) {
+        load_bias_mask();
+    }
+
+    // KQ = K @ Q matrix multiplication:
     if constexpr (KPF && !KPF_NOOP && nbatch_K_last == 0) {
         if ((stride_K2 % 4) == 0) {
             flash_attn_tile_iter_kq_prefetch<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, CPY_NE, oob_check>
                 (Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, KQ_acc);
+            if constexpr (!early_gather) {
+                load_bias_mask();
+            }
         } else {
 #pragma unroll
             for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
                 flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, CPY_NE, use_logit_softcap, oob_check>(
                     Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+                if (!early_gather && k_KQ_0 == 0) {
+                    load_bias_mask();
+                }
             }
         }
     } else {
@@ -721,22 +785,27 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
             flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, CPY_NE, use_logit_softcap, oob_check>(
                 Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+            if (!early_gather && k_KQ_0 == 0) {
+                load_bias_mask();
+            }
         }
     }
     if (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
         flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, CPY_NE, use_logit_softcap, oob_check>(
             Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+        if constexpr (!bias_in_loop && !early_gather) {
+            load_bias_mask();
+        }
     }
 
     // Apply logit softcap + mask, update KQ_max:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
-
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
+            const int ib   = (i_KQ_0/(np*warp_size))*cpw + jc0;
 
 #if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
             // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
@@ -749,15 +818,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
-                float bias = 0.0f;
-                if (ibias.table) {
-                    // Indexed bias, added in F32 to the F16 mask value (ggml_flash_attn_ext_add_indexed_bias).
-                    const int jq   = q_base + j;
-                    const int head = head0 + (jc0 + (threadIdx.y / np)*cpw) % ncols2;
-                    bias = ibias.table[jq*ibias.s_q + head*ibias.s_head + ibias.idx[jq*ibias.s_idx + k_VKQ_0 + i_KQ]];
-                }
                 KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += (ncols2 > 1 || mask) ?
-                    slope*(__half2float(mask[j*stride_mask + k_VKQ_0 + i_KQ]) + bias) : 0.0f;
+                    slope*(__half2float(mask_val[ib]) + bias_val[ib]) : 0.0f;
 
                 KQ_max_new[jc0] = fmaxf(KQ_max_new[jc0], KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] + FATTN_KQ_MAX_OFFSET);
             }
@@ -906,6 +968,20 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
         __syncthreads();
     }
+}
+
+// True when the loop step [k0, k0 + nbatch_fa) holds a 64-key chunk with a visible key for this tile. Without a live-chunk
+// bitmap (live == nullptr) every step runs. The bitmap is uniform across the block, so the step's barriers stay uniform.
+static __device__ __forceinline__ bool flash_attn_tile_step_live(const int * live, const int k0, const int nbatch_fa) {
+    if (!live) {
+        return true;
+    }
+    for (int c = k0/64; c <= (k0 + nbatch_fa - 1)/64; ++c) {
+        if ((live[c/32] >> (c % 32)) & 1) {
+            return true;
+        }
+    }
+    return false;
 }
 
 template<int DKQ, int DV, int ncols1, int ncols2, int WIDE_CPY, bool use_logit_softcap, int MIN_BLOCKS = 0, bool KPF = false, bool KPF_NOOP = false> // D == head size
@@ -1075,10 +1151,13 @@ static __global__ void flash_attn_tile(
 
     __syncthreads();
 
+    // Live-chunk words of this tile, written after the KV_max bounds by flash_attn_mask_to_live_chunks (none without KV_max):
+    const int * live = KV_max ? KV_max + gridDim.x*ne03 + (sequence*gridDim.x + blockIdx.x)*((ne11/64 + 31)/32) : nullptr;
+
     // Main loop over KV cache:
     int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     if (!KV_max && maskh && ncols2 == 1 && ne01.z > 1 && ne11 % 64 == 0) {
-        // No KV_max table (the launcher builds one only from 1024 queries): the causal bound is found here. A 64-key chunk
+        // No KV_max table (the launcher builds one only from 64 queries): the causal bound is found here. A 64-key chunk
         // that every query of the tile masks to -inf adds exp(-inf) = 0, so the loop may stop after the last chunk that
         // has a visible key. The scan runs from the top chunk down, one barrier per chunk; with no visible key it keeps ne11.
         const int tid      = threadIdx.y*warp_size + threadIdx.x;
@@ -1102,14 +1181,16 @@ static __global__ void flash_attn_tile(
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
-            constexpr bool oob_check = false;
-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, cpy_ne, use_logit_softcap, oob_check, KPF, KPF_NOOP>
-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                ibias, sequence*int(ne01.z), head0);
+            if (flash_attn_tile_step_live(live, k_VKQ_0, nbatch_fa)) {
+                constexpr bool oob_check = false;
+                flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, cpy_ne, use_logit_softcap, oob_check, KPF, KPF_NOOP>
+                    (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                    stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+                    ibias, sequence*int(ne01.z), head0);
+            }
             k_VKQ_0 += gridDim.y*nbatch_fa;
         }
-        if (k_VKQ_0 < k_VKQ_max) {
+        if (k_VKQ_0 < k_VKQ_max && flash_attn_tile_step_live(live, k_VKQ_0, nbatch_fa)) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, cpy_ne, use_logit_softcap, oob_check, KPF, KPF_NOOP>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
@@ -1119,11 +1200,13 @@ static __global__ void flash_attn_tile(
     } else {
         // Branch without out-of-bounds checks.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
-            constexpr bool oob_check = false;
-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, cpy_ne, use_logit_softcap, oob_check, KPF, KPF_NOOP>
-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                ibias, sequence*int(ne01.z), head0);
+            if (flash_attn_tile_step_live(live, k_VKQ_0, nbatch_fa)) {
+                constexpr bool oob_check = false;
+                flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, cpy_ne, use_logit_softcap, oob_check, KPF, KPF_NOOP>
+                    (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                    stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+                    ibias, sequence*int(ne01.z), head0);
+            }
         }
     }
 

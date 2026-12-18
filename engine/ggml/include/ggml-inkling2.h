@@ -35,6 +35,37 @@ enum ink2_fmt {
 //   GEMV on the same x (mul_mat_vec_f<float, float, 1, 256>). srcs: x, Bt, signs_in, router weight [n, n_exp];
 //   i0 = a (32), f0 = the rotation scale; result [rot(x) | logits].
 #define INK2_GLUE_RHT_ROUTER 13
+// INK2_GLUE_SCALE_SIGN (prefill, n_tokens > 8): a rotation's sign multiply, and on its output side the scale before it:
+//   y = (x * f0) * s[j] when i0 & 1, else y = x * s[j]; x [n, rows] contiguous, s [n]; result [n, rows] (the chains of
+//   inkling2-loop.cpp's rot() it replaces, bitwise)
+#define INK2_GLUE_SCALE_SIGN 15
+// INK2_GLUE_CTL_PF (prefill, n_tokens > 8): control()'s elementwise tail with its two gate projections made already:
+//   y = (cur - tanh(forget) * cur) + tanh(gain) * message; srcs cur, message, gain, forget (all [n, T] contiguous);
+//   result [n, T]. Each product and sum is rounded as a separate fp32 op (no contraction), bitwise to the chain it replaces.
+#define INK2_GLUE_CTL_PF 16
+// INK2_GLUE_SLOTSUM_PF (prefill, n_tokens > 8): the routed-expert output scaled by its routing weights and summed over the
+//   slots in order: y[i, t] = ((dn[i,0,t] * w[0,t]) + (dn[i,1,t] * w[1,t])) + ...; srcs dn [n, n_used, T] contiguous,
+//   w [1, n_used, T] contiguous; result [n, T]. Bitwise to the mul, cont and adds chain it replaces.
+#define INK2_GLUE_SLOTSUM_PF 17
+// INK2_GLUE_TPERM_SCALE (prefill, n_tokens > 8, input rotations): the second Hadamard stage's transpose with its scale:
+//   y[bi + b*ai, c] = z[ai + a*bi, c] * f0 for z [a, b*cnt] contiguous, a = i0, b = n / a; result [n, cnt]. The copy is
+//   exact and the scale is the one fp32 multiply ggml_scale did, so bitwise to the cont, reshape and scale chain it replaces.
+#define INK2_GLUE_TPERM_SCALE 18
+// INK2_GLUE_NORM2_PF (prefill, n_tokens > 8): control()'s two gate norms in one launch, each written to its half of the
+//   gate's concat buffer: y[t, h*n + c] = rms_norm(src h)[t, c] with eps f0; srcs cur [n, T] and message [n, T] (elements
+//   contiguous, rows strided); result [2n, T]. Each row's sum and scale are the rms_norm_f32<1024> chain's, so it is bitwise
+//   to the two norms and the concat they replace.
+#define INK2_GLUE_NORM2_PF 19
+// INK2_GLUE_TPERM_RSWAP (prefill, n_tokens > 8, rotations with the first product's operands swapped): the output transpose
+//   with the scale: y[bi + b*ai, c] = z[ai + a*(c + cnt*bi)] * f0 for z [a, cnt*b] contiguous, a = i0, b = n / a, cnt = the
+//   column blocks; result [n, cnt]. INK2_GLUE_TPERM_RSWAP_SIGN also multiplies by s[bi + b*ai] (srcs z, s [n]) after the scale.
+#define INK2_GLUE_TPERM_RSWAP      20
+#define INK2_GLUE_TPERM_RSWAP_SIGN 21
+// INK2_GLUE_DN_ROT_LIVE (prefill, n_tokens > 8, the MoE down input's rotation): the same Hadamard rotation as rot() makes
+//   for the slots whose expert is not NVFP4 (only those read it); srcs act [n, n_used*T], ids [n_used, T] (I32), the
+//   side's map (I16, map[2e] the expert's format), signs [n], B [b, b], A [a, a]; a = i0, b = n / a, f0 the scale. A row's
+//   result is scale * A(B(x * signs)) with the composition's index order; rows of NVFP4 experts are left unwritten.
+#define INK2_GLUE_DN_ROT_LIVE 22
 
 // (k bits per weight, g weights per state, log2 of the table size, hashed)
 struct ink2_trellis_params { int k, g, log2K, hashed; };

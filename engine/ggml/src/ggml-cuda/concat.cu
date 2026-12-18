@@ -3,6 +3,27 @@
 #include <stdint.h>
 
 // contiguous kernels
+// dim 1 in 16-byte units: one uint4 per thread. Used when every plane is a whole number of 16-byte units and the
+// base pointers are 16-byte aligned; a pure copy, so the bytes equal the element kernel's. GGML_CUDA_CONCAT16_OFF=1 disables it.
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont_dim1_16(const uint4 * x,
+                                                                                    const uint4 * y,
+                                                                                    uint4 *       dst,
+                                                                                    int64_t       n16,
+                                                                                    int64_t       dst_plane16,
+                                                                                    int64_t       src0_plane16) {
+    ggml_cuda_pdl_sync();
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (int64_t) blockDim.x * gridDim.x) {
+        const int64_t i2 = i / dst_plane16;
+        const int64_t j  = i - i2 * dst_plane16;
+
+        if (j < src0_plane16) {
+            dst[i] = x[i2 * src0_plane16 + j];
+        } else {
+            dst[i] = y[i2 * (dst_plane16 - src0_plane16) + (j - src0_plane16)];
+        }
+    }
+}
+
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(const T * x,
                                                                              const T * y,
@@ -73,6 +94,18 @@ static void concat_cont_cuda(const T * x,
         return;
     }
     if (dim == 1) {
+        static const bool no_concat16 = getenv("GGML_CUDA_CONCAT16_OFF") != nullptr;
+        const int64_t     elems       = 16 / (int64_t) sizeof(T);
+        const int64_t     dst_plane   = ne0 * ne1;
+        const int64_t     src0_plane  = ne0 * ne01;
+        const bool        aligned16   = ((uintptr_t) x | (uintptr_t) y | (uintptr_t) dst) % 16 == 0;
+        if (!no_concat16 && aligned16 && dst_plane % elems == 0 && src0_plane % elems == 0) {
+            const int64_t n16        = n / elems;
+            const int     num_blocks16 = (int) ((n16 + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE);
+            concat_cont_dim1_16<<<num_blocks16, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                (const uint4 *) x, (const uint4 *) y, (uint4 *) dst, n16, dst_plane / elems, src0_plane / elems);
+            return;
+        }
         concat_cont<T, 1><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
         return;
     }

@@ -2806,6 +2806,10 @@ extern "C" {
         GGML_INK2_GLUE_CLIP3     = 9, // three CLIPs in one launch (ggml_ink2_glue_clip3)
         GGML_INK2_GLUE_SET_ROWS2 = 10, // the srcs of two ggml_set_rows nodes (rows F32, idx, cache F16) back to back;
                                        // stores both into their caches; result: a dummy [1]
+        GGML_INK2_GLUE_MIX_MV    = 14, // states [n, S, T] (S even <= 64, or odd <= 7), scores [S, NQ, T] (NQ <= 3,
+                                       // or NQ = 4 with S = 2); result [n, T, NQ]: the depth mix's output product per
+                                       // query, in mul_mat_vec_f's arithmetic (prefill);
+                                       // 11-13 are the decode bundles of ggml-inkling2.h, so the id is 14
     };
 
     GGML_API struct ggml_tensor * ggml_ink2_glue(

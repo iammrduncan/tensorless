@@ -104,7 +104,12 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "%s: greedy%s\n", name.c_str(), toks.c_str());
             continue;
         }
-        std::vector<float> logits((size_t) ids.size() * n_vocab);
+        // INK_LAST=N: logits for the last N positions only, so the outputless batches of the prompt pair as on the server
+        // path (INK_LAST=512 with a 4096-token prompt: seven grouped ubatches, then one with logits); the output holds
+        // those N rows
+        const size_t n_out = getenv("INK_LAST") ? std::min<size_t>(ids.size(), std::max(1, atoi(getenv("INK_LAST")))) : ids.size();
+        const size_t first_out = ids.size() - n_out;
+        std::vector<float> logits(n_out * n_vocab);
         // INK_DECODE=1: one token per llama_decode (the decode path) instead of prefill batches
         const size_t step = getenv("INK_DECODE") ? 1 : 512;
         for (size_t p0 = 0; p0 < ids.size(); p0 += step) {
@@ -115,7 +120,7 @@ int main(int argc, char ** argv) {
                 b.pos[i] = (llama_pos) (p0 + i);
                 b.n_seq_id[i] = 1;
                 b.seq_id[i][0] = 0;
-                b.logits[i] = 1;
+                b.logits[i] = p0 + i >= first_out;
             }
             b.n_tokens = n;
             if (llama_decode(ctx, b) != 0) {
@@ -123,12 +128,13 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             for (int i = 0; i < n; ++i) {
+                if (!b.logits[i]) continue;
                 const float * l = llama_get_logits_ith(ctx, i);
-                std::copy(l, l + n_vocab, logits.begin() + (p0 + i) * n_vocab);
+                std::copy(l, l + n_vocab, logits.begin() + (p0 + i - first_out) * n_vocab);
             }
             llama_batch_free(b);
         }
-        const int32_t nl = (int32_t) name.size(), nt = (int32_t) ids.size();
+        const int32_t nl = (int32_t) name.size(), nt = (int32_t) n_out;
         fwrite(&nl, 4, 1, out);
         fwrite(name.data(), 1, nl, out);
         fwrite(&nt, 4, 1, out);

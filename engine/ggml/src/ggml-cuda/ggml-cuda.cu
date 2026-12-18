@@ -46,6 +46,7 @@
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
 #include "ggml-cuda/pn-gemm-sm60.cuh"
+#include "ggml-cuda/prefill-chunk-launch.cuh"
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
@@ -378,12 +379,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
         if (prop.major == 12 && prop.minor == 1) {
             CUDA_CHECK(cudaSetDevice(physical_id));
             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
-        } else if (const char * sched_env = getenv("GGML_CUDA_SYNC_SCHED") ? getenv("GGML_CUDA_SYNC_SCHED") : "blocking";
+        } else if (const char * sched_env = getenv("GGML_CUDA_SYNC_SCHED") ? getenv("GGML_CUDA_SYNC_SCHED") : "spin";
                    sched_env[0] != '\0' && strcmp(sched_env, "auto") != 0) {
             // How a host thread waits in a stream/event synchronize. The driver default (auto) spins when there
             // are fewer GPUs than cores, which burns the launching thread's CPU share while the GPU works; under
-            // CPU contention that share is what the kernel launches need. blocking (the default here): sleep on
-            // an interrupt; yield: spin with sched_yield; spin: always spin; auto: the driver default.
+            // CPU contention that share is what the kernel launches need. spin (the default here): always spin;
+            // blocking: sleep on an interrupt; yield: spin with sched_yield; auto: the driver default.
             unsigned int flags = 0;
             if (strcmp(sched_env, "blocking") == 0) {
                 flags = cudaDeviceScheduleBlockingSync;
@@ -1843,6 +1844,15 @@ static bool ggml_cuda_q2_batched_mul_mat(const ggml_tensor * node) {
     return node->op == GGML_OP_MUL_MAT && ggml_cuda_q2_h2_f16_applies(node->src[0], node->src[1], node);
 }
 
+// The sink fold of a bias table (dst->src[2] = the sinks, one per column): column c of dst starts at -sinks[c], and the
+// product is added onto it with beta = 1. The sum rounds once, fl(acc + (-sink)) = fl(acc - sink), as the ggml_sub it replaces.
+static __global__ void k_table_sink_fill(float * dst, const float * sinks, const int64_t n_rows, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = -sinks[i / n_rows];
+    }
+}
+
 template<ggml_type compute_type>
 static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
@@ -2044,6 +2054,22 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
 
+    // the bias-table product (one A for every batch, B and C contiguous across the batches): one GEMM over ne11*ne12.
+    // Each output column is the same 16-term dot product as in the batched call, so the bytes match it.
+    const bool table_shape = compute_type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 &&
+            ne13 == 1 && ne12 > 1 && s01 == ne10 && s11 == ne10 && s12 == ne11*ne10 && ne0 == ne01 &&
+            nbd2 == (size_t) ne0*ne11*sizeof(float);
+    if (dst->src[2]) {
+        // the sink fold: the destination starts at -sink, and the product below adds onto it (beta = 1)
+        GGML_ASSERT(table_shape);
+        static const float one = 1.0f;
+        const int64_t n_fill = ne0*ne11*ne12;
+        k_table_sink_fill<<<(int) ((n_fill + 255) / 256), 256, 0, main_stream>>>(
+                (float *) dst_ptr, (const float *) dst->src[2]->data, ne0, n_fill);
+        CUDA_CHECK(cudaGetLastError());
+        beta = &one;
+    }
+
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
@@ -2073,9 +2099,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 cudaStreamIsCapturing(main_stream, &cap_status);
                 if (cap_status != cudaStreamCaptureStatusNone) { n_workers = 0; }
             }
+            // Square rotation products: the full chunks go out as one launch of cuBLAS's own kernel (prefill-chunk-launch.cu).
+            // When it issues them, the loops below only run the remainder.
+            const bool chunks_launched = ggml_cuda_prefill_chunks_launch(main_stream, cublas_h, ne01, ne10, n_full, chunk_n,
+                    (const float *) alpha, (const float *) src0_ptr, s01, (const float *) src1_ptr, s11,
+                    (const float *) beta,  (float *) dst_ptr, ne0);
             if (n_workers <= 0) {
-                int64_t c = 0;
-                for (int64_t i = 0; i < n_full; ++i, c += chunk_n) {
+                int64_t c = chunks_launched ? n_full * chunk_n : 0;
+                for (int64_t i = 0; i < n_full && !chunks_launched; ++i, c += chunk_n) {
                     CUBLAS_CHECK(
                         cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                                 ne01, chunk_n, ne10,
@@ -2156,8 +2187,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     CUDA_CHECK(cudaStreamWaitEvent(main_stream, ev.join[w]));
                 }
             } else {
-                int64_t c = 0;
-                for (int64_t i = 0; i < n_full; ++i, c += chunk_n) {
+                int64_t c = chunks_launched ? n_full * chunk_n : 0;
+                for (int64_t i = 0; i < n_full && !chunks_launched; ++i, c += chunk_n) {
                     CUBLAS_CHECK(
                         cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                                 ne01, chunk_n, ne10,
@@ -2228,6 +2259,13 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr, cu_data_type,   ne0,
                     cu_compute_type,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else if (table_shape) {
+        CUBLAS_CHECK(
+        cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                ne01, ne11*ne12, ne10,
+                (const float *) alpha, (const float *) src0_ptr, s01,
+                                       (const float *) src1_ptr, s11,
+                (const float *) beta,  (float       *)  dst_ptr, ne0));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -6639,11 +6677,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->ne[1] > max_ne1) { max_ne1 = cgraph->nodes[i]->ne[1]; }
         }
-        fprintf(stderr, "MEMDBG key=%016llx n_nodes=%d max_ne1=%lld free %lld -> %lld MiB (delta %lld) pool %lld -> %lld MiB\n",
+        size_t stack_limit = 0;
+        cudaDeviceGetLimit(&stack_limit, cudaLimitStackSize);
+        fprintf(stderr, "MEMDBG key=%016llx n_nodes=%d max_ne1=%lld free %lld -> %lld MiB (delta %lld) pool %lld -> %lld MiB stack_limit %lld\n",
                 (unsigned long long) graph_key, cgraph->n_nodes, (long long) max_ne1,
                 (long long) (memdbg_free_pre >> 20), (long long) (free_post >> 20),
                 (long long) (((int64_t) free_post - (int64_t) memdbg_free_pre) >> 20),
-                (long long) (memdbg_pool_pre >> 20), (long long) (cuda_ctx->pool().cached() >> 20));
+                (long long) (memdbg_pool_pre >> 20), (long long) (cuda_ctx->pool().cached() >> 20),
+                (long long) stack_limit);
     }
 
     return GGML_STATUS_SUCCESS;
@@ -7624,7 +7665,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    (2 * op->ne[0] + op->src[1]->ne[0] * op->src[1]->ne[0]) * sizeof(float) <= 48 * 1024;
         case GGML_OP_INK2_MUL_MAT:
             if (ggml_get_op_params_i32(op, 4) > 0) {
-                return op->src[9]->ne[0] <= 10240; // several sets (inkling2_loop's mul_mat_multi)
+                // several sets (inkling2_loop's mul_mat_multi; mul_mat_desc keeps x in src[1])
+                return (op->src[0]->type == GGML_TYPE_I64 ? op->src[1] : op->src[9])->ne[0] <= 10240;
             }
             return op->src[4]->ne[0] <= 10240 && (op->src[5] == nullptr || op->src[5]->ne[1] <= 4096);
         case GGML_OP_TURBO_WHT:
@@ -8064,6 +8106,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
             cudaStreamCreateWithPriority(&ctx->streams[device][0], cudaStreamNonBlocking, greatest_priority) != cudaSuccess) {
             (void) cudaGetLastError();
             ctx->streams[device][0] = nullptr; // created on first use, at the default priority
+        }
+    }
+
+    // The per-thread call stack is 256 B, not the driver's 1 KiB default: 28 MiB on a P100 instead of 112 MiB
+    // (56 SMs x 2048 threads). GGML_CUDA_STACK_BYTES overrides it (1024 restores the default). A kernel that needs more
+    // makes the driver raise the limit; GGML_CUDA_MEM_DEBUG prints the limit after each graph, which shows any raise.
+    {
+        size_t stack_bytes = 256;
+        if (const char * e = getenv("GGML_CUDA_STACK_BYTES")) {
+            stack_bytes = (size_t) atoll(e);
+        }
+        ggml_cuda_set_device(device);
+        if (cudaDeviceSetLimit(cudaLimitStackSize, stack_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: cudaDeviceSetLimit(cudaLimitStackSize, %zu) failed\n", __func__, stack_bytes);
         }
     }
 

@@ -1161,6 +1161,66 @@ static __global__ void k_ink2_conv2(const ink2_conv2_args a, int n_snap, int C, 
     ink2_conv_chan(s.cur, s.past, s.ps, s.kern, s.dyn, s.n_heads, s.sa, n_snap, s.y, C, T, scale, c);
 }
 
+// ---- prefill convolution (any T; flag 0x800): one thread a channel and INK2_CONV_PF_RUN tokens of a block row. The
+// first row reads the 3 inputs before its tokens from the past, the others from cur, and writes the state snapshot
+// after its own reads of the past (the same channel's memory). Bitwise to the op chain it replaces: ssm_conv's taps
+// from 0 in ascending order (fmaf), its bias (0), then the dynamic taps as separately rounded products and sums,
+// the scale, and the residual.
+#define INK2_CONV_PF_RUN 32
+static __global__ void k_ink2_conv_pf(const float * cur, const float * past, int64_t ps, const float * kern,
+                                      const float * dyn, int n_heads, const ink2_conv_args sa, int n_snap, float * y,
+                                      int C, int T, float scale, const float * res) {
+    const int c  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t0 = blockIdx.y * INK2_CONV_PF_RUN;
+    if (c >= C) {
+        return;
+    }
+    // x[k]: the padded input (3 past inputs, then cur) at token t0 - 3 + k
+    float x[3 + INK2_CONV_PF_RUN];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        x[j] = t0 == 0 ? past[c * ps + j] : cur[(int64_t) (t0 - 3 + j) * C + c];
+    }
+#pragma unroll
+    for (int i = 0; i < INK2_CONV_PF_RUN; ++i) {
+        x[3 + i] = t0 + i < T ? cur[(int64_t) (t0 + i) * C + c] : 0.0f;
+    }
+    if (blockIdx.y == 0) {
+        for (int s = 0; s < n_snap; ++s) {
+            for (int j = 0; j < 3; ++j) {
+                sa.snap[s][c * 3 + j] = cur[(int64_t) (T - s + j - 3) * C + c];
+            }
+        }
+    }
+    float k[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        k[j] = kern[c * 4 + j];
+    }
+    const int h = dyn ? c / (C / n_heads) : 0;
+#pragma unroll
+    for (int i = 0; i < INK2_CONV_PF_RUN; ++i) {
+        const int t = t0 + i;
+        if (t < T) {
+            float o = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                o = fmaf(x[i + j], k[j], o);
+            }
+            o += 0.0f; // ssm_conv's bias
+            if (dyn) {
+                const float * dt = dyn + ((int64_t) t * n_heads + h) * 4;
+#pragma unroll
+                for (int lag = 0; lag < 4; ++lag) {
+                    o = __fadd_rn(o, __fmul_rn(x[i + 3 - lag], dt[lag]));
+                }
+            }
+            const float v = __fmul_rn(__fadd_rn(x[i + 3], o), scale);
+            y[(int64_t) t * C + c] = res ? __fadd_rn(res[(int64_t) t * C + c], v) : v;
+        }
+    }
+}
+
 // ---- two f16 cache stores (the K and V set_rows of one layer visit) in one launch: store blockIdx.y; each element
 // converted as k_set_rows converts it
 struct ink2_set_rows_set {
@@ -1212,6 +1272,107 @@ static __global__ void __launch_bounds__(256) k_ink2_table_sr2(const ink2_table_
 static int64_t ink2_row_stride(const ggml_tensor * t) {
     GGML_ASSERT(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float));
     return t->ne[1] > 1 ? (int64_t) (t->nb[1] / sizeof(float)) : t->ne[0];
+}
+
+// The depth mix's output product for one query (n_q = 1, S even, S <= 64) in mul_mat_vec_f<float, float, 1, 32>'s
+// arithmetic, which is what ggml_cuda_mul_mat runs for it on sm_60: the warp's lane l < S/2 takes the pair k = 2l, 2l+1
+// (x and the scores), accumulates the two products from +0 in that order (ggml_cuda_mad), then the warp's xor
+// butterfly folds at 16, 8, 4, 2, 1. One thread per (e, t) replays that tree on the states in their own layout
+// (states [n, S, T]), so no transposed copy is made. Bitwise to the mul_mat it replaces.
+// The same butterfly, evaluated depth-first: W<O, L> is lane L's value after the folds at offsets 16 .. O, so
+// W<O, L> = W<2O, L> + W<2O, L + O> and W<1, 0> is the warp's sum. Each subtree is computed in registers as the
+// recursion reaches it; the 32-entry array of k_ink2_mix_mv_arr sat in local memory instead.
+template <int O, int L>
+struct ink2_mix_tree {
+    static __device__ __forceinline__ float f(const float * x, const float * q, int64_t n, int S) {
+        return __fadd_rn(ink2_mix_tree<2 * O, L>::f(x, q, n, S), ink2_mix_tree<2 * O, L + O>::f(x, q, n, S));
+    }
+};
+template <int L>
+struct ink2_mix_tree<32, L> {
+    static __device__ __forceinline__ float f(const float * x, const float * q, int64_t n, int S) {
+        float a = 0.0f;
+        if (2*L < S) {
+            a = __fmaf_rn(x[(int64_t) (2*L)*n],   q[2*L],   a);
+            a = __fmaf_rn(x[(int64_t) (2*L+1)*n], q[2*L+1], a);
+        }
+        return a;
+    }
+};
+
+// Four queries (S = 2 only): the K = 2 product of the cuBLAS mul_mat that the four-query mix ran before. cuBLAS rounds
+// each product and sums them from +0 (no fma): bitwise to it for T = 4, 9, 508, 512, 1024 (zero-injected states too).
+static __device__ __forceinline__ float ink2_mix_pair(const float * x, const float * q, int64_t n) {
+    return __fadd_rn(__fadd_rn(0.0f, __fmul_rn(x[0], q[0])), __fmul_rn(x[n], q[1]));
+}
+
+// NQ queries per token: scores [S, NQ, T], output [n, T, NQ] (query k's rows at (k*T + t)*n)
+static __global__ void __launch_bounds__(256) k_ink2_mix_mv(const float * s, const float * p, float * y, int n,
+                                                             int64_t NT, int S, int NQ, int T) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= NT) {
+        return;
+    }
+    const int64_t e = idx % n;
+    const int64_t t = idx / n;
+    const float * x = s + t * S * n + e; // x[k*n]: state k of row e
+    for (int k = 0; k < NQ; ++k) {
+        const float * q = p + (t * NQ + k) * S; // the scores of token t, query k
+        y[((int64_t) k * T + t) * n + e] = NQ == 4 ? ink2_mix_pair(x, q, n) : ink2_mix_tree<1, 0>::f(x, q, n, S);
+    }
+}
+
+// The product for an odd state count (S <= 7): one thread per (e, t) sums the products left to right from +0.
+static __global__ void __launch_bounds__(256) k_ink2_mix_mv_odd(const float * s, const float * p, float * y, int n,
+                                                                 int64_t NT, int S, int NQ, int T) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= NT) {
+        return;
+    }
+    const int64_t e = idx % n;
+    const int64_t t = idx / n;
+    const float * x = s + t * S * n + e; // x[k*n]: state k of row e
+    for (int qk = 0; qk < NQ; ++qk) {
+        const float * q = p + (t * NQ + qk) * S; // the scores of token t, query qk
+        float a = 0.0f;
+        for (int k = 0; k < S; ++k) {
+            a = __fadd_rn(a, __fmul_rn(x[(int64_t) k*n], q[k]));
+        }
+        y[((int64_t) qk * T + t) * n + e] = a;
+    }
+}
+
+// INK2_MIX_MV_ARR=1: the array form of the same tree (leave-one-out control)
+static __global__ void __launch_bounds__(256) k_ink2_mix_mv_arr(const float * s, const float * p, float * y, int n,
+                                                                 int64_t NT, int S, int NQ, int T) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= NT) {
+        return;
+    }
+    const int64_t e = idx % n;
+    const int64_t t = idx / n;
+    const float * x = s + t * S * n + e; // x[k*n]: state k of row e
+    for (int qk = 0; qk < NQ; ++qk) {
+        const float * q = p + (t * NQ + qk) * S; // the scores of token t, query qk
+        float v[32];
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            float a = 0.0f;
+            if (2*l < S) {
+                a = __fmaf_rn(x[(int64_t) (2*l)*n],   q[2*l],   a);
+                a = __fmaf_rn(x[(int64_t) (2*l+1)*n], q[2*l+1], a);
+            }
+            v[l] = a;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+            for (int l = 0; l < off; ++l) {
+                v[l] = __fadd_rn(v[l], v[l + off]);
+            }
+        }
+        y[((int64_t) qk * T + t) * n + e] = v[0];
+    }
 }
 
 void ggml_cuda_op_ink2_glue(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1312,6 +1473,27 @@ void ggml_cuda_op_ink2_glue(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             for (int g = 0; g < G; ++g) {
                 k_ink2_mix<<<dim3(8, T), 512, 0, stream>>>(a, (const float *) q->data + (int64_t) g * NQ * n,
                                                             y + (int64_t) g * NQ * T * n, n, T, S, NQ, 1e-6f, scale);
+            }
+        } break;
+        case GGML_INK2_GLUE_MIX_MV: {
+            const ggml_tensor * st = src[0];
+            const ggml_tensor * sc = src[1];
+            const int n = st->ne[0], S = st->ne[1], T = st->ne[2], NQ = dst->ne[2];
+            GGML_ASSERT(st->type == GGML_TYPE_F32 && ggml_is_contiguous(st) && ggml_is_contiguous(sc));
+            GGML_ASSERT((S % 2 == 0 && S <= 64) || (S % 2 == 1 && S <= 7));
+            GGML_ASSERT(NQ >= 1 && NQ <= 4 && (NQ <= 3 || S == 2) && sc->ne[0] == S && sc->ne[1] == NQ && sc->ne[2] == T);
+            GGML_ASSERT(dst->ne[1] == T && dst->ne[0] == n);
+            const int64_t NT = (int64_t) n * T;
+            static const bool mix_mv_arr = getenv("INK2_MIX_MV_ARR") != nullptr;
+            if (S % 2 == 1) {
+                k_ink2_mix_mv_odd<<<(unsigned) ((NT + 255) / 256), 256, 0, stream>>>(
+                    (const float *) st->data, (const float *) sc->data, y, n, NT, S, NQ, T);
+            } else if (mix_mv_arr && NQ <= 3) { // the four-query pair is k_ink2_mix_mv's only
+                k_ink2_mix_mv_arr<<<(unsigned) ((NT + 255) / 256), 256, 0, stream>>>(
+                    (const float *) st->data, (const float *) sc->data, y, n, NT, S, NQ, T);
+            } else {
+                k_ink2_mix_mv<<<(unsigned) ((NT + 255) / 256), 256, 0, stream>>>(
+                    (const float *) st->data, (const float *) sc->data, y, n, NT, S, NQ, T);
             }
         } break;
         case GGML_INK2_GLUE_CTL_DOWN: {
@@ -1526,7 +1708,7 @@ void ggml_cuda_op_ink2_glue(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             const ggml_tensor * cur = src[0], * past = src[1], * kern = src[2], * dyn = src[3];
             const ggml_tensor * res = (i0 & 0x200) ? src[8] : nullptr;
             const int C = dst->ne[0], T = dst->ne[1];
-            GGML_ASSERT(ggml_is_contiguous(cur) && T <= INK2_GLUE_T && past->nb[0] == sizeof(float));
+            GGML_ASSERT(ggml_is_contiguous(cur) && (T <= INK2_GLUE_T || (i0 & 0x800)) && past->nb[0] == sizeof(float));
             GGML_ASSERT(kern->ne[0] == 4 && kern->ne[1] == C && ggml_is_contiguous(kern));
             GGML_ASSERT(n_snap <= 4 && n_snap <= T);
             GGML_ASSERT(!res || (ggml_is_contiguous(res) && res->ne[0] == C && ggml_nelements(res) == (int64_t) C * T));
@@ -1534,6 +1716,19 @@ void ggml_cuda_op_ink2_glue(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             for (int s = 0; s < n_snap; ++s) {
                 sa.snap[s] = (float *) src[4 + s]->data;
             }
+            if (i0 & 0x800) {
+                // prefill (any T, flag 0x800): the convolution, its dynamic taps, the snapshots and the residual in one launch
+                GGML_ASSERT(cur->ne[0] == C && cur->ne[1] == T && T >= 3 && !(i0 & 0x400));
+                GGML_ASSERT(!dyn || (ggml_is_contiguous(dyn) && C % (int) (dyn->ne[0] / 4) == 0));
+                const int nt = ink2_conv_nt();
+                k_ink2_conv_pf<<<dim3((C + nt - 1) / nt, (T + INK2_CONV_PF_RUN - 1) / INK2_CONV_PF_RUN), nt, 0, stream>>>(
+                    (const float *) cur->data, (const float *) past->data, (int64_t) (past->nb[1] / sizeof(float)),
+                    (const float *) kern->data, dyn ? (const float *) dyn->data : nullptr,
+                    dyn ? (int) (dyn->ne[0] / 4) : 1, sa, n_snap, y, C, T, f0,
+                    res ? (const float *) res->data : nullptr);
+                break;
+            }
+            GGML_ASSERT(T <= INK2_GLUE_T);
             if (i0 & 0x400) {
                 const ggml_tensor * logits = src[5], * ids = src[6];
                 GGML_ASSERT(T == 1 && n_snap <= 1 && !dyn && cur->ne[0] == C && cur->ne[1] == 8 && cur->ne[2] == 1);
@@ -1667,6 +1862,79 @@ void ggml_cuda_op_ink2_glue(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             ink2_rht_router_launch((const float *) x->data, (const float *) Bt->data, (const float *) si->data, f0, y,
                                    (const float *) w->data, (const float *) x->data, y + n, n,
                                    (int) (w->nb[1] / sizeof(float)), (int) w->ne[1], stream);
+        } break;
+        case INK2_GLUE_SCALE_SIGN: {
+            // prefill rotations (ink2-pf.cu): the input is contiguous and the sign vector is one row
+            const ggml_tensor * x = src[0], * s = src[1];
+            const int n = (int) dst->ne[0];
+            GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(dst) && s->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_nelements(s) == n && ggml_nelements(x) == ggml_nelements(dst) && n > 0);
+            ink2_pf_scale_sign_launch((const float *) x->data, (const float *) s->data, y, n,
+                                      ggml_nelements(x) / n, f0, i0 & 1, stream);
+        } break;
+        case INK2_GLUE_TPERM_SCALE: {
+            // prefill rotation's output transpose with its scale (ink2-pf.cu): z [a, b*cnt] contiguous, a in i0
+            const ggml_tensor * z = src[0];
+            const int a = i0;
+            const int n = (int) dst->ne[0];
+            GGML_ASSERT(ggml_is_contiguous(z) && ggml_is_contiguous(dst) && a > 0 && n > 0 && n % a == 0);
+            GGML_ASSERT(ggml_nelements(z) == ggml_nelements(dst) && ggml_nelements(dst) % n == 0);
+            ink2_pf_tperm_scale_launch((const float *) z->data, y, a, n / a, ggml_nelements(dst) / n, f0, stream);
+        } break;
+        case INK2_GLUE_TPERM_RSWAP:
+        case INK2_GLUE_TPERM_RSWAP_SIGN: {
+            // prefill rotation's output transpose after the swapped first product (ink2-pf.cu): z [a, cnt*b] contiguous,
+            // a in i0; the _SIGN variant multiplies the scaled output by the sign vector src[1]
+            const ggml_tensor * z = src[0];
+            const ggml_tensor * s = op == INK2_GLUE_TPERM_RSWAP_SIGN ? src[1] : nullptr;
+            const int a = i0;
+            const int n = (int) dst->ne[0];
+            GGML_ASSERT(ggml_is_contiguous(z) && ggml_is_contiguous(dst) && a > 0 && n > 0 && n % a == 0);
+            GGML_ASSERT(ggml_nelements(z) == ggml_nelements(dst) && ggml_nelements(dst) % n == 0);
+            GGML_ASSERT(!s || (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == n));
+            ink2_pf_tperm_rswap_launch((const float *) z->data, s ? (const float *) s->data : nullptr, y, a, n / a,
+                                       ggml_nelements(dst) / n, f0, stream);
+        } break;
+        case INK2_GLUE_DN_ROT_LIVE: {
+            // prefill MoE down input rotation for the live slots (ink2-pf.cu): act [n, n_used*T] and the signs, B and A
+            // factors, with ids [n_used, T] and the side's map; a = i0, the scale f0
+            const ggml_tensor * act = src[0], * ids = src[1], * map = src[2], * sg = src[3], * B = src[4], * A = src[5];
+            const int n = (int) dst->ne[0];
+            GGML_ASSERT(ggml_is_contiguous(act) && ggml_is_contiguous(dst) && ids->type == GGML_TYPE_I32);
+            GGML_ASSERT(map->type == GGML_TYPE_I16 && sg->type == GGML_TYPE_F32 && B->type == GGML_TYPE_F32 && A->type == GGML_TYPE_F32);
+            GGML_ASSERT(i0 == 16 && n == i0 * 72 && ggml_nelements(sg) == n && ggml_nelements(act) == ggml_nelements(dst));
+            ink2_pf_dn_rot_live_launch((const float *) act->data, (const int32_t *) ids->data, (const int16_t *) map->data,
+                                       INK2_NVFP4, (const float *) sg->data, (const float *) B->data,
+                                       (const float *) A->data, y, ggml_nelements(dst) / n, f0, stream);
+        } break;
+        case INK2_GLUE_CTL_PF: {
+            // prefill control() tail (ink2-pf.cu): cur, message, gain and forget, all contiguous [n, T]
+            const ggml_tensor * cur = src[0], * msg = src[1], * gp = src[2], * fp = src[3];
+            const int64_t ne = ggml_nelements(dst);
+            GGML_ASSERT(ggml_is_contiguous(cur) && ggml_is_contiguous(msg) && ggml_is_contiguous(gp) &&
+                        ggml_is_contiguous(fp) && ggml_is_contiguous(dst));
+            GGML_ASSERT(ggml_nelements(cur) == ne && ggml_nelements(msg) == ne && ggml_nelements(gp) == ne &&
+                        ggml_nelements(fp) == ne);
+            ink2_pf_ctl_launch((const float *) cur->data, (const float *) msg->data, (const float *) gp->data,
+                               (const float *) fp->data, y, ne, stream);
+        } break;
+        case INK2_GLUE_SLOTSUM_PF: {
+            // prefill MoE slot sum (ink2-pf.cu): dn [n, n_used, T] and the routing weights w [1, n_used, T]
+            const ggml_tensor * dn = src[0], * w = src[1];
+            const int n = (int) dst->ne[0], n_used = (int) dn->ne[1];
+            const int64_t T = dn->ne[2];
+            GGML_ASSERT(ggml_is_contiguous(dn) && ggml_is_contiguous(w) && ggml_is_contiguous(dst));
+            GGML_ASSERT(dn->ne[0] == n && dst->ne[1] == T && ggml_nelements(w) == n_used * T);
+            ink2_pf_slotsum_launch((const float *) dn->data, (const float *) w->data, y, n, n_used, T, stream);
+        } break;
+        case INK2_GLUE_NORM2_PF: {
+            // prefill control() gate norms (ink2-pf.cu): cur and message [n, T] (rows strided), the result [2n, T]
+            const ggml_tensor * a = src[0], * b = src[1];
+            const int n = (int) a->ne[0];
+            GGML_ASSERT(n >= 1024 && a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
+            GGML_ASSERT(b->ne[0] == n && dst->ne[0] == 2 * n && a->ne[1] == dst->ne[1] && b->ne[1] == dst->ne[1]);
+            ink2_pf_norm2_launch((const float *) a->data, a->nb[1] / sizeof(float), (const float *) b->data,
+                                 b->nb[1] / sizeof(float), y, n, dst->ne[1], f0, stream);
         } break;
         default:
             GGML_ABORT("ink2_glue: unknown sub-op %d", op);

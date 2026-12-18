@@ -69,6 +69,9 @@ struct ink2_gate {
 struct ink2_layer {
     bool swa = true;
     ink2_lin q, k, v, o, og, rel;
+    // decode: the device pointers of q, rel, og, k and v (codes, scales, table: 3 I64 each), read by the one-launch
+    // attention product (mul_mat_desc); filled once the weights are allocated
+    ggml_tensor * attn_desc = nullptr;
     ggml_tensor * attn_res_query = nullptr, * ffn_res_query = nullptr;
     ggml_tensor * attn_norm = nullptr, * q_norm = nullptr, * k_norm = nullptr, * v_norm = nullptr, * ffn_norm = nullptr;
     ggml_tensor * post_attn_conv = nullptr, * post_ffn_conv = nullptr;
@@ -436,6 +439,26 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
             had_sizes.insert(l->n);
             if (l->signs_out) had_sizes.insert(l->m);
         }
+        {
+            // decode: q, rel, og, k, v (the order of mul_mat_desc's sets) as codes, scales, table pointers: an I64 table
+            // in the weights' buffer, written by alloc_fill once the buffer exists
+            ggml_tensor * t5[5][3] = {};
+            const ink2_lin * l5[5] = { &L.q, &L.rel, &L.og, &L.k, &L.v };
+            for (int s = 0; s < 5; ++s) {
+                t5[s][0] = l5[s]->codes;
+                t5[s][1] = l5[s]->scales;
+                t5[s][2] = l5[s]->table;
+            }
+            L.attn_desc = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I64, 15);
+            uploads_dev.push_back({L.attn_desc, [t5](void * dst) {
+                int64_t * d = (int64_t *) dst;
+                for (int s = 0; s < 5; ++s) {
+                    for (int k = 0; k < 3; ++k) {
+                        d[3 * s + k] = (int64_t) (uintptr_t) t5[s][k]->data;
+                    }
+                }
+            }});
+        }
 
         if (i > 0) L.attn_res_query = f32(SP + "attention_input.query");
         L.ffn_res_query = f32(SP + "mlp_input.query");
@@ -715,11 +738,69 @@ struct ink2_graph : public llm_graph_context {
         return !off && n_tokens == 1 && use(bit);
     }
     ggml_tensor * zero_sinks = nullptr;
+    // prefill depth mix (n_tokens > 8, GPU weights): the output product as GGML_INK2_GLUE_MIX_MV, bitwise to the
+    // mul_mat it replaces; INK2_MIX_MV_OFF=1 keeps the mul_mat
+    bool mix_mv = false;
+    // prefill MoE activation (n_tokens > 8, GPU weights): the soft-capped SwiGLU as one GGML_INK2_GLUE_SWIGLU launch,
+    // bitwise to the op chain it replaces; INK2_PF_SWIGLU_OFF=1 keeps the chain
+    bool swiglu_pf = false;
+    // prefill depth mix memo (n_tokens > 8): see mix_stack(); INK2_MIX_MEMO_OFF=1 keeps the concat chain
+    bool memo_mix = false;
+    // prefill convolutions (n_tokens > 8, one sequence): each convolution as one GGML_INK2_GLUE_CONV node with flag
+    // 0x800 (the chain of transposed concat, state copy, ssm_conv and tail it replaces); INK2_PF_CONV_OFF=1 keeps the chain
+    bool conv_pf = false;
+    // prefill rotations (n_tokens > 8, GPU weights): the input sign multiply on a contiguous input and the output scale
+    // with the output sign multiply, each as one GGML_INK2_GLUE_SCALE_SIGN launch, bitwise to the chains rot() keeps;
+    // INK2_PF_SIGN_OFF=1 keeps the chains
+    bool sign_pf = false;
+    // prefill control() tail (n_tokens > 8, GPU weights): the elementwise tail as one GGML_INK2_GLUE_CTL_PF launch
+    // after the two gate projections; INK2_PF_CTL_OFF=1 keeps the chain
+    bool ctl_pf = false;
+    // prefill control() gate norms (n_tokens > 8, GPU weights): both norms written to the halves of the gate's concat
+    // buffer by one GGML_INK2_GLUE_NORM2_PF launch; INK2_PF_NORM2_OFF=1 keeps the two norms and the concat
+    bool norm2_pf = false;
+    // prefill MoE slot sum (n_tokens > 8, GPU weights): the routing-weight multiply and the slot sum as one
+    // GGML_INK2_GLUE_SLOTSUM_PF launch; INK2_PF_SLOT_OFF=1 keeps the mul, cont and adds
+    bool slot_pf = false;
+    // prefill rotation output (n_tokens > 8): the packed product is read in place when contiguous, no copy;
+    // INK2_PF_RCOPY_OFF=1 keeps the copy
+    bool rcopy_pf = false;
+    bool tperm_pf = false;
+    // prefill rotations (n_tokens > 8, with tperm_pf): the first product's operands swapped, so its output reads as the
+    // second product's input with no transpose, and the output transpose, scale and sign are one launch each;
+    // INK2_PF_RSWAP_OFF=1 keeps the transposing chain of tperm_pf
+    bool rswap_pf = false;
+    // prefill bias table (n_tokens > 8, GPU weights): the sink logits go in as the product's src[2] and are subtracted
+    // by ggml-cuda (the destination starts at -sink, beta = 1), in place of the ggml_sub after the product
+    bool table_fold = false;
 
     ink2_graph(const llama_model_inkling2_loop & model, const llm_graph_params & params) : llm_graph_context(params), w(*model.ink2) {
         static const bool glue_off = getenv("INK2_GLUE_OFF") != nullptr;
+        static const bool mix_mv_off = getenv("INK2_MIX_MV_OFF") != nullptr;
+        static const bool swiglu_pf_off = getenv("INK2_PF_SWIGLU_OFF") != nullptr;
+        static const bool memo_mix_off = getenv("INK2_MIX_MEMO_OFF") != nullptr;
+        static const bool conv_pf_off = getenv("INK2_PF_CONV_OFF") != nullptr;
+        static const bool sign_pf_off = getenv("INK2_PF_SIGN_OFF") != nullptr;
+        static const bool ctl_pf_off = getenv("INK2_PF_CTL_OFF") != nullptr;
+        static const bool norm2_pf_off = getenv("INK2_PF_NORM2_OFF") != nullptr;
+        static const bool slot_pf_off = getenv("INK2_PF_SLOT_OFF") != nullptr;
+        static const bool rcopy_pf_off = getenv("INK2_PF_RCOPY_OFF") != nullptr;
+        static const bool tperm_pf_off = getenv("INK2_PF_TPERM_OFF") != nullptr;
+        static const bool rswap_pf_off = getenv("INK2_PF_RSWAP_OFF") != nullptr;
         const ggml_backend_buffer_t wbuf = w.layers[0].router->buffer;
         glue = !glue_off && n_tokens <= 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        mix_mv = !mix_mv_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        swiglu_pf = !swiglu_pf_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        sign_pf = !sign_pf_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        ctl_pf = !ctl_pf_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        norm2_pf = !norm2_pf_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        slot_pf = !slot_pf_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        rcopy_pf = !rcopy_pf_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        tperm_pf = !tperm_pf_off && n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        rswap_pf = !rswap_pf_off && tperm_pf;
+        table_fold = n_tokens > 8 && wbuf && !ggml_backend_buffer_is_host(wbuf);
+        memo_mix = !memo_mix_off && n_tokens > 8;
+        conv_pf = !conv_pf_off;
         static const int mask = getenv("INK2_GLUE_MASK") ? atoi(getenv("INK2_GLUE_MASK")) : 2047;
         glue_mask = mask;
         build(model);
@@ -743,14 +824,43 @@ struct ink2_graph : public llm_graph_context {
             return ggml_ink2_rht(ctx0, x, out ? nullptr : signs, out ? h.B : h.Bt, out ? signs : nullptr, h.a,
                                  1.0f / sqrtf((float) n));
         }
-        x = ggml_reshape_2d(ctx0, ggml_cont(ctx0, x), n, cnt);
-        if (!out) x = ggml_mul(ctx0, x, signs);
+        if (sign_pf && !out) {
+            // the input sign multiply reads a contiguous x directly, in one launch (no copy)
+            x = ggml_reshape_2d(ctx0, ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x), n, cnt);
+            x = glue_op((ggml_ink2_glue_op) INK2_GLUE_SCALE_SIGN, { x, signs }, GGML_TYPE_F32, n, cnt, 1);
+        } else {
+            // an output rotation's input is the packed product, already contiguous: read it in place (rcopy_pf)
+            const bool in_place = out && rcopy_pf && ggml_is_contiguous(x);
+            x = ggml_reshape_2d(ctx0, in_place ? x : ggml_cont(ctx0, x), n, cnt);
+            if (!out) x = ggml_mul(ctx0, x, signs);
+        }
+        if (rswap_pf) {
+            // the B product with its operands swapped: [a*cnt, b] reads as [a, cnt*b], the A product's input, so no
+            // transpose sits between the two; the output transpose with its scale (and the output sign) is one launch
+            ggml_tensor * z = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, x, h.b, h.a * cnt), out ? h.Bt : h.B);
+            z = ggml_mul_mat(ctx0, out ? h.At : h.A, ggml_reshape_2d(ctx0, z, h.a, cnt * h.b));
+            const float scale = 1.0f / sqrtf((float) n);
+            if (out) {
+                return glue_op((ggml_ink2_glue_op) INK2_GLUE_TPERM_RSWAP_SIGN, { z, signs }, GGML_TYPE_F32, n, cnt, 1, h.a, scale);
+            }
+            return glue_op((ggml_ink2_glue_op) INK2_GLUE_TPERM_RSWAP, { z }, GGML_TYPE_F32, n, cnt, 1, h.a, scale);
+        }
         // [b, a*cnt]: contract the B index, then the A index
         ggml_tensor * z = ggml_mul_mat(ctx0, out ? h.Bt : h.B, ggml_reshape_2d(ctx0, x, h.b, h.a * cnt));
         z = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, z, h.b, h.a, cnt), 1, 0, 2, 3)); // [a, b, cnt]
         z = ggml_mul_mat(ctx0, out ? h.At : h.A, ggml_reshape_2d(ctx0, z, h.a, h.b * cnt));
+        if (tperm_pf && !out) {
+            // the output transpose and the scale in one launch (bitwise to the cont, reshape and ggml_scale below)
+            return glue_op((ggml_ink2_glue_op) INK2_GLUE_TPERM_SCALE, { z }, GGML_TYPE_F32, n, cnt, 1, h.a,
+                           1.0f / sqrtf((float) n));
+        }
         z = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, z, h.a, h.b, cnt), 1, 0, 2, 3)); // [b, a, cnt]
         z = ggml_reshape_2d(ctx0, z, n, cnt);
+        if (sign_pf && out) {
+            // the output scale and sign multiply as one launch: (z * scale) * signs
+            return glue_op((ggml_ink2_glue_op) INK2_GLUE_SCALE_SIGN, { z, signs }, GGML_TYPE_F32, n, cnt, 1, 1,
+                           1.0f / sqrtf((float) n));
+        }
         z = ggml_scale(ctx0, z, 1.0f / sqrtf((float) n));
         if (out) z = ggml_mul(ctx0, z, signs);
         return z;
@@ -887,6 +997,55 @@ struct ink2_graph : public llm_graph_context {
         return true;
     }
 
+    // decode (one token): the q, rel, og, k and v products as one GGML_OP_INK2_MUL_MAT node of five sets with two
+    // sources: the I64 table desc (set i's codes, scales and table pointers at 3 i ..; the CUDA backend reads them
+    // there, so the node needs no source slot per matrix) and x = rot_multi's node. Op params: 4 the set count, 5 + i
+    // the formats, 10 + i the rows, 15 the first slice. ys[i] equals mul_mat_multi's product. False (ys untouched) when
+    // INK2_DESC_OFF is set, the inputs are not rot_multi's slices, or a matrix or format is outside the merged kernel.
+    bool mul_mat_desc(const std::vector<ggml_tensor *> & xr, const std::vector<const ink2_lin *> & L, ggml_tensor * desc,
+                      ggml_tensor ** ys) {
+        static const bool off = getenv("INK2_DESC_OFF") != nullptr;
+        const int n = (int) L.size();
+        if (off || !glue || !desc || n_tokens != 1 || n != 5 || xr.size() != 5) {
+            return false;
+        }
+        ggml_tensor * r = xr[0]->view_src;
+        if (!r || r->type != GGML_TYPE_F32 || r->ne[1] != 1 || r->ne[3] != 1 || !ggml_is_contiguous(r) || r->ne[2] < n) {
+            return false;
+        }
+        int32_t params[16] = { 0 };
+        int64_t total = 0;
+        for (int i = 0; i < n; ++i) {
+            const ggml_tensor * v = xr[i];
+            const int f = L[i]->fmt;
+            if (v->view_src != r || v->view_offs != (size_t) i * r->nb[2] || L[i]->m <= 0 ||
+                !(f == INK2_HT2 || f == INK2_HT3 || f == INK2_RTR4 || f == INK2_LM6 || f == INK2_LM8) ||
+                !L[i]->codes->data || !L[i]->scales->data || !L[i]->table->data ||
+                (uintptr_t) L[i]->codes->data % 16 != 0 || (uintptr_t) L[i]->table->data % 16 != 0) {
+                return false;
+            }
+            params[5 + i] = f;
+            params[10 + i] = (int32_t) L[i]->m;
+            total += L[i]->m;
+        }
+        ggml_tensor * y = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, total);
+        params[0] = L[0]->fmt;
+        params[1] = (int32_t) total;
+        params[2] = (int32_t) r->ne[0];
+        params[4] = n;
+        params[15] = 0;
+        memcpy(y->op_params, params, sizeof(params));
+        y->op = GGML_OP_INK2_MUL_MAT;
+        y->src[0] = desc;
+        y->src[1] = r;
+        size_t off_b = 0;
+        for (int i = 0; i < n; ++i) {
+            ys[i] = ggml_view_2d(ctx0, y, L[i]->m, 1, L[i]->m * sizeof(float), off_b);
+            off_b += L[i]->m * sizeof(float);
+        }
+        return true;
+    }
+
     // decode (one token): the output rotations of the linears in L (ys[i] L[i]'s packed product, a slice of one of at
     // most two mul_mat_multi nodes) as one GGML_OP_INK2_RHT node of several sizes (op param 3 bit 2; op params 2 the
     // set count, 4 the columns, 5 + 2 i set i's a | B source << 12 | input source << 16 and 6 + 2 i its input offset in
@@ -982,6 +1141,45 @@ struct ink2_graph : public llm_graph_context {
         return ggml_mul(ctx0, cur, ggml_clamp(ctx0, f, -INFINITY, 1.0f));
     }
 
+    // prefill depth mix memo: the normalized rows of a block list as one stack [n_embd, n_blocks, n_tokens]. rms_norm
+    // works per row, so each block's row is normalized once; a list that extends a memoized one (a prefix of it)
+    // concatenates onto that stack. Up to 3 lists are kept.
+    struct mix_memo_entry {
+        std::vector<ggml_tensor *> blocks;
+        ggml_tensor * stack;
+    };
+    std::vector<mix_memo_entry> mix_memo;
+
+    ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & blocks) {
+        size_t n_have = 0;
+        ggml_tensor * stack = nullptr;
+        size_t hit = mix_memo.size();
+        for (size_t i = 0; i < mix_memo.size(); ++i) {
+            const auto & m = mix_memo[i].blocks;
+            if (m.size() > n_have && m.size() <= blocks.size() && std::equal(m.begin(), m.end(), blocks.begin())) {
+                n_have = m.size();
+                stack = mix_memo[i].stack;
+                hit = i;
+            }
+        }
+        if (n_have == blocks.size()) {
+            return stack;
+        }
+        for (size_t k = n_have; k < blocks.size(); ++k) {
+            ggml_tensor * s = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, blocks[k], n_embd, 1, n_tokens), 1e-6f);
+            stack = stack ? ggml_concat(ctx0, stack, s, 1) : s;
+        }
+        if (hit == mix_memo.size()) {
+            if (mix_memo.size() == 3) {
+                mix_memo.erase(mix_memo.begin());
+            }
+            mix_memo.push_back({});
+            hit = mix_memo.size() - 1;
+        }
+        mix_memo[hit] = { blocks, stack };
+        return stack;
+    }
+
     // attention over the depth: [n_embd, n_q, n_tokens]
     // (glue: the result is [n_embd, n_tokens, n_q], so each query's slice is contiguous; view_q reads either form)
     ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
@@ -995,17 +1193,38 @@ struct ink2_graph : public llm_graph_context {
             return ggml_ink2_glue(ctx0, GGML_INK2_GLUE_MIX, v, n, GGML_TYPE_F32, n_embd, n_tokens, n_q, 0, 0.0f);
         }
         ggml_tensor * states = nullptr;
-        for (ggml_tensor * b : blocks) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, b, n_embd, 1, n_tokens);
-            states = states ? ggml_concat(ctx0, states, s, 1) : s;
+        if (memo_mix && !blocks.empty()) {
+            // the blocks' normalized rows from the memo, then the current row normalized: the same rows as the chain below
+            ggml_tensor * c = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
+            states = ggml_concat(ctx0, mix_stack(blocks), c, 1);
+        } else {
+            for (ggml_tensor * b : blocks) {
+                ggml_tensor * s = ggml_reshape_3d(ctx0, b, n_embd, 1, n_tokens);
+                states = states ? ggml_concat(ctx0, states, s, 1) : s;
+            }
+            ggml_tensor * c = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+            states = states ? ggml_concat(ctx0, states, c, 1) : c;
+            states = ggml_rms_norm(ctx0, states, 1e-6f);
         }
-        ggml_tensor * c = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-        states = states ? ggml_concat(ctx0, states, c, 1) : c;
-        states = ggml_rms_norm(ctx0, states, 1e-6f);
         const int64_t n_q = ggml_nelements(query) / n_embd;
         ggml_tensor * q = ggml_repeat(ctx0, ggml_reshape_3d(ctx0, query, n_embd, n_q, 1), ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, n_q, n_tokens));
         ggml_tensor * scores = ggml_mul_mat(ctx0, states, q); // [n_states, n_q, T]
         scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f / sqrtf((float) n_embd), 0.0f);
+        // one to three queries, an even number of states (mul_mat_vec_f's float2 path), or an odd one of at most 7: the
+        // same product in one kernel, read in the states' own layout (no transposed copy); the result has the glue layout
+        // [n_embd, n_tokens, n_q]. INK2_MIX_ODD_OFF=1 keeps the odd counts on the mul_mat
+        // INK2_MIX_NQ3_OFF=1 keeps the three-query depth mix (the attention's) on the mul_mat
+        // INK2_MIX_NQ4_OFF=1 keeps the four-query message mix on the mul_mat; four queries only for two states, where
+        // the product is the K=2 one the mul_mat computes, bitwise
+        static const bool mix_odd_off = getenv("INK2_MIX_ODD_OFF") != nullptr;
+        static const bool mix_nq3_off = getenv("INK2_MIX_NQ3_OFF") != nullptr;
+        static const bool mix_nq4_off = getenv("INK2_MIX_NQ4_OFF") != nullptr;
+        const int64_t n_s = states->ne[1];
+        if (mix_mv && (n_q == 1 || (n_q == 3 && !mix_nq3_off) || (n_q == 4 && n_s == 2 && !mix_nq4_off)) &&
+            (n_s % 2 == 0 ? n_s <= 64 : (n_s <= 7 && !mix_odd_off))) {
+            ggml_tensor * v[2] = {states, scores};
+            return ggml_ink2_glue(ctx0, GGML_INK2_GLUE_MIX_MV, v, 2, GGML_TYPE_F32, n_embd, n_tokens, n_q, 0, 0.0f);
+        }
         return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores); // [n_embd, n_q, T]
     }
 
@@ -1037,7 +1256,9 @@ struct ink2_graph : public llm_graph_context {
         const size_t row_size = ggml_row_size(state->type, hparams.n_embd_r());
         const float out_scale = 1.0f / sqrtf((float) ((dynamic ? 2 : 1) * INK2_CONV + 1));
 
-        if (use(16) && n_seqs == 1 && n_written <= 4 && ggml_is_contiguous(cur) && state->type == GGML_TYPE_F32) {
+        const bool pf = conv_pf && n_tokens > 8;
+        if ((use(16) || pf) && n_seqs == 1 && n_written <= 4 && ggml_is_contiguous(cur) && state->type == GGML_TYPE_F32 &&
+            (!dynamic || ggml_is_contiguous(dynamic))) {
             // the convolution, the dynamic taps, the residual and the state snapshots in one kernel
             ggml_tensor * v[GGML_MAX_SRC] = {};
             v[0] = cur;
@@ -1051,9 +1272,12 @@ struct ink2_graph : public llm_graph_context {
             int32_t flags = (int32_t) n_written;
             // glue: the residual add in the same kernel (0x200), and on one token the MoE slot sum that feeds it
             // (0x400): its srcs taken over, so the slot sum never goes to memory
-            if (res && use(1024) && ggml_is_contiguous(res) && res->ne[0] == C && ggml_nelements(res) == C * n_tokens) {
+            if (res && (use(1024) || pf) && ggml_is_contiguous(res) && res->ne[0] == C && ggml_nelements(res) == C * n_tokens) {
                 v[8] = res;
                 flags |= 0x200;
+            }
+            if (pf) {
+                flags |= 0x800; // prefill, any n_tokens (ggml-cuda: k_ink2_conv_pf)
             }
             float ss_scale = 0.0f;
             if (use(1024) && n_tokens == 1 && n_written <= 1 && !dynamic && cur->op == GGML_OP_INK2_GLUE &&
@@ -1147,10 +1371,29 @@ struct ink2_graph : public llm_graph_context {
             return glue_op(GGML_INK2_GLUE_CTL_BLEND, {cur, message, g, gt.gain, gt.forget}, GGML_TYPE_F32, n_embd,
                            n_tokens, 1);
         }
-        ggml_tensor * g = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
+        ggml_tensor * g;
+        if (norm2_pf && n_embd >= 1024 && cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32 &&
+            cur->nb[0] == sizeof(float) && message->nb[0] == sizeof(float) && cur->ne[0] == n_embd &&
+            message->ne[0] == n_embd && cur->ne[1] == n_tokens && message->ne[1] == n_tokens && cur->ne[2] == 1 &&
+            message->ne[2] == 1) {
+            // both norms and the concat they fed as one launch: each norm written to its half, bitwise to the chain below
+            g = glue_op((ggml_ink2_glue_op) INK2_GLUE_NORM2_PF, {cur, message}, GGML_TYPE_F32, 2 * n_embd, n_tokens, 1,
+                        0, 1e-6f);
+        } else {
+            g = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
+        }
         g = ggml_mul_mat(ctx0, gt.down, g);
-        ggml_tensor * gain   = ggml_tanh(ctx0, ggml_mul_mat(ctx0, gt.gain, g));
-        ggml_tensor * forget = ggml_tanh(ctx0, ggml_mul_mat(ctx0, gt.forget, g));
+        ggml_tensor * gain_pre   = ggml_mul_mat(ctx0, gt.gain, g);
+        ggml_tensor * forget_pre = ggml_mul_mat(ctx0, gt.forget, g);
+        const int64_t ne = (int64_t) n_embd * n_tokens;
+        if (ctl_pf && cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
+            ggml_is_contiguous(message) && ggml_nelements(cur) == ne && ggml_nelements(message) == ne) {
+            // the tail (tanh, products, sum) as one launch: the same ops in the same order, bitwise to the chain below
+            return glue_op((ggml_ink2_glue_op) INK2_GLUE_CTL_PF, {cur, message, gain_pre, forget_pre}, GGML_TYPE_F32,
+                           n_embd, n_tokens, 1);
+        }
+        ggml_tensor * gain   = ggml_tanh(ctx0, gain_pre);
+        ggml_tensor * forget = ggml_tanh(ctx0, forget_pre);
         return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
     }
 
@@ -1239,26 +1482,45 @@ struct ink2_graph : public llm_graph_context {
         wts = ggml_scale(ctx0, wts, hparams.expert_weights_scale);
         wts = ggml_reshape_3d(ctx0, wts, 1, n_used, n_tokens);
 
+        // the slabs of one side chain into one output: each writes its routed (token, slot) pairs and no others, so
+        // no slab's zeros are added to the others' values (the decode chain's form; no full-size zero fill)
         auto side = [&](const ink2_side & S, ggml_tensor * raw, ggml_tensor * rotd, int64_t M) {
             ggml_tensor * acc = nullptr;
             for (const auto & sl : S.slabs) {
-                ggml_tensor * y = ggml_ink2_mul_mat(ctx0, sl.codes, sl.scales, sl.table, sl.aux,
-                        sl.fmt == INK2_NVFP4 ? raw : rotd, ids, S.map, sl.fmt, M);
-                acc = acc ? ggml_add(ctx0, acc, y) : y;
+                acc = ggml_ink2_mul_mat_into(ctx0, sl.codes, sl.scales, sl.table, sl.aux,
+                        sl.fmt == INK2_NVFP4 ? raw : rotd, ids, S.map, acc, sl.fmt, M);
             }
             return acc;
         };
         ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens);
         ggml_tensor * xr = ggml_reshape_3d(ctx0, rot(x, L.gu.signs, false), n_embd, 1, n_tokens);
         ggml_tensor * gu = side(L.gu, x3, xr, 2 * n_ff); // [2*n_ff, n_used, T]
-        ggml_tensor * g = ggml_cont(ctx0, ggml_view_3d(ctx0, gu, n_ff, n_used, n_tokens, gu->nb[1], gu->nb[2], 0));
-        ggml_tensor * u = ggml_cont(ctx0, ggml_view_3d(ctx0, gu, n_ff, n_used, n_tokens, gu->nb[1], gu->nb[2], n_ff * gu->nb[0]));
-        // softcap(g, 4) * sigmoid(g) * softcap(u, 25)
-        ggml_tensor * gc = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, g, 0.25f)), 4.0f);
-        ggml_tensor * uc = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, u, 1.0f / 25.0f)), 25.0f);
-        ggml_tensor * act = ggml_mul(ctx0, ggml_mul(ctx0, gc, ggml_sigmoid(ctx0, g)), uc); // [n_ff, n_used, T]
-        ggml_tensor * actr = ggml_reshape_3d(ctx0, rot(act, L.dn.signs, false), n_ff, n_used, n_tokens);
+        ggml_tensor * act = nullptr;
+        if (swiglu_pf) {
+            // the same softcap-SwiGLU in one launch, reading gu once: [n_ff, n_used, T]
+            act = glue_op(GGML_INK2_GLUE_SWIGLU, {gu}, GGML_TYPE_F32, n_ff, n_used, n_tokens);
+        } else {
+            ggml_tensor * g = ggml_cont(ctx0, ggml_view_3d(ctx0, gu, n_ff, n_used, n_tokens, gu->nb[1], gu->nb[2], 0));
+            ggml_tensor * u = ggml_cont(ctx0, ggml_view_3d(ctx0, gu, n_ff, n_used, n_tokens, gu->nb[1], gu->nb[2], n_ff * gu->nb[0]));
+            // softcap(g, 4) * sigmoid(g) * softcap(u, 25)
+            ggml_tensor * gc = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, g, 0.25f)), 4.0f);
+            ggml_tensor * uc = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, u, 1.0f / 25.0f)), 25.0f);
+            act = ggml_mul(ctx0, ggml_mul(ctx0, gc, ggml_sigmoid(ctx0, g)), uc); // [n_ff, n_used, T]
+        }
+        // the rotation of the slots whose expert is not NVFP4 only: the NVFP4 slabs read act, so no other row is read
+        const ink2_hadamard & hd = w.had.at((int) n_ff);
+        ggml_tensor * actr = nullptr;
+        if (hd.a == 16 && hd.b == 72 && L.dn.map && ggml_is_contiguous(act)) {
+            actr = glue_op((ggml_ink2_glue_op) INK2_GLUE_DN_ROT_LIVE, {act, ids, L.dn.map, L.dn.signs, hd.B, hd.A},
+                           GGML_TYPE_F32, n_ff, n_used, n_tokens, hd.a, 1.0f / sqrtf((float) n_ff));
+        } else {
+            actr = ggml_reshape_3d(ctx0, rot(act, L.dn.signs, false), n_ff, n_used, n_tokens);
+        }
         ggml_tensor * dn = side(L.dn, act, actr, n_embd); // [n_embd, n_used, T]
+        if (slot_pf && ggml_is_contiguous(dn) && dn->ne[0] == n_embd && dn->ne[1] == n_used && dn->ne[2] == n_tokens) {
+            // the routing weights and the slot sum in one launch, the same adds in the same slot order (ink2-pf.cu)
+            return glue_op((ggml_ink2_glue_op) INK2_GLUE_SLOTSUM_PF, {dn, wts}, GGML_TYPE_F32, n_embd, n_tokens, 1);
+        }
         dn = ggml_mul(ctx0, dn, wts);
         ggml_tensor * out = nullptr;
         for (int64_t s = 0; s < n_used; ++s) {
@@ -1423,10 +1685,20 @@ struct ink2_graph : public llm_graph_context {
         // q, rel, og (in[0]), k (in[1]) and v (in[2]): their input rotations in one node
         std::vector<ggml_tensor *> xr = rot_multi({in[0], in[0], in[0], in[1], in[2]}, {&L.q, &L.rel, &L.og, &L.k, &L.v});
         auto xr_at = [&](size_t i) { return i < xr.size() ? xr[i] : nullptr; };
-        // decode: the q, rel and og products in one launch, and k and v in another
+        // decode: the q, rel, og, k and v products in one launch (mul_mat_desc); else the q, rel and og products in one
+        // launch, and k and v in another
         ggml_tensor * yq[3] = { nullptr, nullptr, nullptr }, * ykv[2] = { nullptr, nullptr };
-        mul_mat_multi(xr, {0, 1, 2}, {&L.q, &L.rel, &L.og}, yq);
-        mul_mat_multi(xr, {3, 4}, {&L.k, &L.v}, ykv);
+        ggml_tensor * yd[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+        if (mul_mat_desc(xr, {&L.q, &L.rel, &L.og, &L.k, &L.v}, L.attn_desc, yd)) {
+            yq[0] = yd[0];
+            yq[1] = yd[1];
+            yq[2] = yd[2];
+            ykv[0] = yd[3];
+            ykv[1] = yd[4];
+        } else {
+            mul_mat_multi(xr, {0, 1, 2}, {&L.q, &L.rel, &L.og}, yq);
+            mul_mat_multi(xr, {3, 4}, {&L.k, &L.v}, ykv);
+        }
         // decode: the q, rel, og, k and v output rotations in one launch
         ggml_tensor * yo[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
         const bool rmixed = rot_out_mixed({&L.q, &L.rel, &L.og, &L.k, &L.v}, {yq[0], yq[1], yq[2], ykv[0], ykv[1]}, yo);
@@ -1509,7 +1781,12 @@ struct ink2_graph : public llm_graph_context {
                             n_tokens);
         } else {
             table = ggml_mul_mat(ctx0, ggml_pad(ctx0, L.rel_proj, 0, 1, 0, 0), R);
-            table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            if (table_fold) {
+                // the sinks are subtracted by the product (ggml-cuda, k_table_sink_fill): no ggml_sub pass over the table
+                table->src[2] = sinks;
+            } else {
+                table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            }
         }
         if (!cparams.flash_attn) {
             table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));

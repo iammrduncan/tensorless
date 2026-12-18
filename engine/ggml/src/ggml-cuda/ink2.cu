@@ -11,21 +11,6 @@
 #define INK2_THREADS 256
 #define INK2_RMAX    8
 
-struct ink2_args {
-    const uint8_t * codes;
-    const uint8_t * scales;
-    const void    * table;
-    const float   * e4m3;
-    const float   * x;
-    const int32_t * ids;
-    const int16_t * map;
-    float         * y;
-    const int32_t * row_map;
-    int M_out;
-    int64_t codes_nb_e, scales_nb_e; // byte strides between the experts of a slab
-    int M, K, R;
-    int N, n_used, n_xs, n_exp;
-};
 
 template <int FMT>
 static __device__ void ink2_decode_row_par(const ink2_args & a, const uint8_t * codes, const uint8_t * scales, float outer,
@@ -372,19 +357,38 @@ static bool ink2_launch_vec(const ink2_args & a, int n_pairs, cudaStream_t strea
     const int n_eff = a.ids ? std::max(1, n_pairs / 2) : 1;
     int rpb = (int) (((int64_t) a.M * n_eff + 223) / 224);
     rpb = std::max(INK2_VEC_WARPS, std::min(64, (rpb + INK2_VEC_WARPS - 1) / INK2_VEC_WARPS * INK2_VEC_WARPS));
-    const int x_floats = (a.ids ? 1 : a.N) * a.K;
-    const size_t smem = n_tab * sizeof(float) + x_floats * sizeof(float) +
-                        (size_t) INK2_VEC_WARPS * ((row_bytes + 16 + sc_bytes + 15) / 16 * 16);
-    if (smem > 48 * 1024) {
+    // dense columns are independent in the kernel (each column's dot runs in its own lane order), so columns that do
+    // not fit the 48 KiB staging together go in balanced groups, one launch each; the bytes equal the one-launch bytes
+    static const bool no_group = getenv("GGML_INK2_NO_TAILGROUP") != nullptr;
+    const size_t smem_fixed = (size_t) n_tab * sizeof(float) +
+                              (size_t) INK2_VEC_WARPS * ((row_bytes + 16 + sc_bytes + 15) / 16 * 16);
+    const int cols = a.ids ? 1 : a.N;
+    int group = cols;
+    while (group > 1 && smem_fixed + (size_t) group * a.K * sizeof(float) > 48 * 1024) {
+        --group;
+    }
+    if (smem_fixed + (size_t) group * a.K * sizeof(float) > 48 * 1024 || (no_group && group < cols)) {
         return false;
     }
+    const int ngroups = (cols + group - 1) / group;
+    const int gcols   = (cols + ngroups - 1) / ngroups;
     const dim3 grid((a.M + rpb - 1) / rpb, n_pairs, 1);
-    if (x_floats == a.K) {
-        ink2_mul_mat_vec_kernel<FMT, 1><<<grid, INK2_VEC_WARPS * WARP_SIZE, smem, stream>>>(
-            a, rpb, n_tab, x_floats, row_bytes, sc_bytes);
-    } else {
-        ink2_mul_mat_vec_kernel<FMT, INK2_VEC_NC><<<grid, INK2_VEC_WARPS * WARP_SIZE, smem, stream>>>(
-            a, rpb, n_tab, x_floats, row_bytes, sc_bytes);
+    for (int c0 = 0; c0 < cols; c0 += gcols) {
+        ink2_args ag = a;
+        if (!a.ids) {
+            ag.N = std::min(gcols, cols - c0);
+        }
+        ag.x = a.x + (int64_t) c0 * a.K;
+        ag.y = a.y + (int64_t) c0 * a.M_out;
+        const int x_floats = (a.ids ? 1 : ag.N) * a.K;
+        const size_t smem = smem_fixed + x_floats * sizeof(float);
+        if (x_floats == a.K) {
+            ink2_mul_mat_vec_kernel<FMT, 1><<<grid, INK2_VEC_WARPS * WARP_SIZE, smem, stream>>>(
+                ag, rpb, n_tab, x_floats, row_bytes, sc_bytes);
+        } else {
+            ink2_mul_mat_vec_kernel<FMT, INK2_VEC_NC><<<grid, INK2_VEC_WARPS * WARP_SIZE, smem, stream>>>(
+                ag, rpb, n_tab, x_floats, row_bytes, sc_bytes);
+        }
     }
     return true;
 }
@@ -426,79 +430,6 @@ static __device__ __forceinline__ uint4 ink2_chunk_load(const uint8_t * crow, co
         v.z = __ldg(cp + 2);
     }
     return v;
-}
-
-// the chunk's 16 code-table values (NVFP4: the e2m1 values; the block scale is applied to the chunk's sum)
-// TH (trellis only): the table sits in shared memory as its f16 bits, each value widened on read (exact, so the same
-// f32 as the f32 table holds)
-// PH (ht only): the table is indexed by the 12-bit state itself (entry s holds entry hash(s)), so the hash is skipped
-template <int FMT, bool TH = false, bool PH = false>
-static __device__ __forceinline__ void ink2_chunk_decode(const uint4 raw, const float * tab, const float * e2m1, int K,
-                                                         int kq, float * w) {
-    if constexpr (FMT <= INK2_RTR4) {
-        constexpr int kb = FMT == INK2_HT1 || FMT == INK2_RTR1 ? 1 : FMT == INK2_HT2 || FMT == INK2_RTR2 ? 2 :
-                           FMT == INK2_RTR4 ? 4 : 3;
-        constexpr int g  = FMT == INK2_HT1 || FMT == INK2_HT2 ? 4 : FMT == INK2_HT3 ? 2 : 1;
-        constexpr int l2 = FMT == INK2_HT1 || FMT == INK2_HT2 ? 9 : FMT == INK2_HT3 ? 10 : 12;
-        // the windows start at bit (15 - j - g + 1) kb past the chunk's lowest position, which lies at bit 0 or 16 of
-        // the first word (16 kb divides it): shift that out so every window offset below is a constant
-        uint32_t w0 = raw.x, w1 = raw.y, w2 = raw.z;
-        if constexpr (kb % 2 == 1) {
-            if (((K - 1 - (kq + 15)) * kb) & 16) {
-                w0 = __funnelshift_r(w0, w1, 16);
-                w1 = __funnelshift_r(w1, w2, 16);
-                w2 = w2 >> 16;
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 16; j += g) {
-            const int o = (15 - (j + g - 1)) * kb;
-            const uint32_t wl = o < 32 ? w0 : o < 64 ? w1 : w2;
-            const uint32_t wh = o < 32 ? w1 : w2;
-            const int sh = o & 31;
-            uint32_t idx = (sh + 12 <= 32 ? wl >> sh : __funnelshift_r(wl, wh, sh)) & 4095u;
-            if constexpr (FMT <= INK2_HT3 && !PH) {
-                idx = (uint32_t) (idx * 0x9E3779B1u) >> (32 - l2);
-            }
-            if constexpr (TH && g == 4) {
-                const uint2 h = ((const uint2 *) tab)[idx];
-                w[j + 0] = __half2float(__ushort_as_half((unsigned short) (h.x & 0xFFFFu)));
-                w[j + 1] = __half2float(__ushort_as_half((unsigned short) (h.x >> 16)));
-                w[j + 2] = __half2float(__ushort_as_half((unsigned short) (h.y & 0xFFFFu)));
-                w[j + 3] = __half2float(__ushort_as_half((unsigned short) (h.y >> 16)));
-            } else if constexpr (TH && g == 2) {
-                const uint32_t h = ((const uint32_t *) tab)[idx];
-                w[j + 0] = __half2float(__ushort_as_half((unsigned short) (h & 0xFFFFu)));
-                w[j + 1] = __half2float(__ushort_as_half((unsigned short) (h >> 16)));
-            } else if constexpr (TH) {
-                w[j] = __half2float(__ushort_as_half(((const unsigned short *) tab)[idx]));
-            } else {
-#pragma unroll
-                for (int t = 0; t < g; ++t) {
-                    w[j + t] = tab[idx * g + t];
-                }
-            }
-        }
-    } else if constexpr (FMT == INK2_NVFP4) {
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            w[j] = e2m1[((j < 8 ? raw.x : raw.y) >> ((j & 7) * 4)) & 0xF];
-        }
-    } else if constexpr (FMT == INK2_LM8) {
-        const uint32_t cw[4] = { raw.x, raw.y, raw.z, raw.w };
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            w[j] = tab[(cw[j / 4] >> ((j % 4) * 8)) & 0xFF];
-        }
-    } else {
-        const uint64_t lo = (uint64_t) raw.x | ((uint64_t) raw.y << 32);
-        const uint64_t hi = (uint64_t) raw.y | ((uint64_t) raw.z << 32);
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int b = 6 * j;
-            w[j] = tab[(b < 32 ? lo >> b : hi >> (b - 32)) & 63u];
-        }
-    }
 }
 
 // x sits in shared memory chunk by chunk, xst floats apart (20: lane c's float4 reads at 20 c land on distinct banks
@@ -1024,290 +955,115 @@ static bool ink2_launch_multi(ink2_multi_args & A, int n, cudaStream_t stream) {
     return true;
 }
 
-// Prefill path (N > INK2_TILE_MIN_N columns): a tiled GEMM. Each block owns BM rows x BN routed columns (experts: the
-// (token, slot) pairs of one slab, listed once per op by ink2_route_kernel) and walks K in steps of BK: the block
-// decodes the BM x BK weight tile into shared memory as the code table's f32 value (NVFP4: e2m1 x E4M3 block scale),
-// stages the BK x BN activation tile, and each thread accumulates a 4 x 4 register tile in f32. The row's f16 scale
-// (NVFP4: the expert's outer scale) multiplies the sum after the K loop. Not bitwise equal to ink2_mul_mat_kernel
-// (which scales each weight before the dot): rounding-level differences only.
+// Five attention sets of one decode step (inkling2_loop's mul_mat_desc) in one launch: ink2_multi_body's per-set work
+// with the matrices read from the I64 table src[0] (set i's codes, scales and table pointers at 3 i .. 3 i + 2, in
+// device memory), so the node needs no source slot per matrix. x = src[1] [K, 1, S]; op params 5 + i the formats,
+// 10 + i the rows, 15 the first slice. Every block runs the same rows, chunks and summation order as the multi launch.
+#define INK2_DESC_SETS 5
 
-#define INK2_TILE_BM      128
-#define INK2_TILE_BN      32
-#define INK2_TILE_BK      32
-#define INK2_TILE_THREADS 256
-#define INK2_TILE_MIN_N   32
+struct ink2_desc_args {
+    const int64_t * desc;
+    const float   * x[INK2_DESC_SETS];
+    float         * y[INK2_DESC_SETS];
+    int fmt[INK2_DESC_SETS], M[INK2_DESC_SETS], rpb[INK2_DESC_SETS], n_tab[INK2_DESC_SETS], row_bytes[INK2_DESC_SETS];
+    int blk[INK2_DESC_SETS + 1];
+    int K, xcs;
+};
 
-static __global__ void ink2_route_kernel(const int32_t * ids, const int16_t * map, int fmt, int n_exp, int n_pairs,
-                                         int cap, int * list, int * counts) {
-    __shared__ int s_e, s_cnt;
-    const int slab = blockIdx.x;
-    if (threadIdx.x == 0) {
-        s_e = -1;
-        s_cnt = 0;
-    }
-    __syncthreads();
-    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
-        if (map[2 * e] == fmt && map[2 * e + 1] == slab) {
-            s_e = e;
-        }
-    }
-    __syncthreads();
-    const int e = s_e;
-    if (e >= 0) {
-        for (int i = threadIdx.x; i < n_pairs; i += blockDim.x) {
-            if (ids[i] == e) {
-                const int j = atomicAdd(&s_cnt, 1);
-                if (j < cap) {
-                    list[(int64_t) slab * cap + j] = i;
-                }
-            }
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        counts[slab] = min(s_cnt, cap);
-    }
-}
-
-template <int FMT>
-static __global__ void __launch_bounds__(INK2_TILE_THREADS)
-ink2_mul_mat_tile_kernel(const ink2_args a, const int * list, const int * counts, const int cap, const int n_tab,
-                         const int row_bytes) {
+static __device__ __forceinline__ void ink2_mul_mat_desc_body(const ink2_desc_args & A) {
     extern __shared__ float smem[];
-    float * tab = smem;
-    float * Ws  = tab + n_tab;                                  // [BK][BM + 4]
-    float * Xs  = Ws + INK2_TILE_BK * (INK2_TILE_BM + 4);      // [BK][BN + 4]
-    __shared__ int s_x[INK2_TILE_BN], s_o[INK2_TILE_BN];
-
-    const bool experts = a.ids != nullptr;
-    const uint8_t * codes  = a.codes;
-    const uint8_t * scales = a.scales;
-    float outer = 1.0f;
-    const int c0 = blockIdx.y * INK2_TILE_BN;
-    int cnt = a.N;
-    const int * lst = nullptr;
-    if (experts) {
-        const int slab = blockIdx.z;
-        cnt = counts[slab];
-        if (c0 >= cnt) {
-            return;
-        }
-        lst = list + (int64_t) slab * cap;
-        codes  += slab * a.codes_nb_e;
-        scales += slab * a.scales_nb_e;
-        if constexpr (FMT == INK2_NVFP4) {
-            outer = ((const float *) a.table)[slab];
-        }
-    } else if (c0 >= cnt) {
-        return;
+    const int b = blockIdx.x;
+    int set = 0;
+#pragma unroll
+    for (int i = 1; i < INK2_DESC_SETS; ++i) {
+        set = b >= A.blk[i] ? i : set;
     }
-    const int K = a.K;
-    const int tid = threadIdx.x;
-    if (tid < INK2_TILE_BN) {
-        const int c = c0 + tid;
-        if (c < cnt) {
-            if (experts) {
-                const int i = lst[c];
-                const int t = i / a.n_used, s = i % a.n_used;
-                s_o[tid] = i;
-                s_x[tid] = t * a.n_xs + (a.n_xs > 1 ? s : 0);
-            } else {
-                s_o[tid] = c;
-                s_x[tid] = c;
-            }
-        } else {
-            s_o[tid] = -1;
-            s_x[tid] = -1;
-        }
-    }
-    for (int j = tid; j < n_tab; j += blockDim.x) {
-        if constexpr (FMT <= INK2_RTR4) {
-            tab[j] = ink2_f16_to_f32(((const uint16_t *) a.table)[j]);
-        } else if constexpr (FMT == INK2_NVFP4) {
-            tab[j] = a.e4m3[j];
-        } else {
-            tab[j] = ((const float *) a.table)[j];
-        }
-    }
-    __syncthreads();
-
-    const int r0 = blockIdx.x * INK2_TILE_BM;
-    // decode role: one row, 16 consecutive k of the BK step
-    const int dr = tid % INK2_TILE_BM, dk = (tid / INK2_TILE_BM) * 16;
-    const bool row_ok = r0 + dr < a.M;
-    const uint8_t * crow = codes + (int64_t) (r0 + dr) * row_bytes;
-    // activation role: one column, 4 consecutive k
-    const int xc = tid / 8, xk = (tid % 8) * 4;
-    const int xcol = s_x[xc];
-    const float * xsrc = xcol >= 0 ? a.x + (int64_t) xcol * K : nullptr;
-    // compute role: 4 rows x 4 columns
-    const int tx = tid % 8, ty = tid / 8;
-
-    float acc[4][4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            acc[i][j] = 0.0f;
-        }
-    }
-
-    for (int k0 = 0; k0 < K; k0 += INK2_TILE_BK) {
-        // weights
-        if (row_ok) {
-            float * wdst = Ws + dk * (INK2_TILE_BM + 4) + dr;
-            const int kq = k0 + dk; // a multiple of 16
-            if constexpr (FMT <= INK2_RTR4) {
-                constexpr int kb = FMT == INK2_HT1 || FMT == INK2_RTR1 ? 1 : FMT == INK2_HT2 || FMT == INK2_RTR2 ? 2 :
-                                   FMT == INK2_RTR4 ? 4 : 3;
-                constexpr int g  = FMT == INK2_HT1 || FMT == INK2_HT2 ? 4 : FMT == INK2_HT3 ? 2 : 1;
-                constexpr int l2 = FMT == INK2_HT1 || FMT == INK2_HT2 ? 9 : FMT == INK2_HT3 ? 10 : 12;
-                const uint32_t * words = (const uint32_t *) crow;
-                const int wpr = row_bytes / 4;
-                // the 16 weights' windows lie in 3 words from the lowest bit position (that of column kq + 15)
-                const int bp0 = (K - 1 - (kq + 15)) * kb;
-                const int w0i = bp0 >> 5;
-                const uint32_t w0 = __ldg(words + w0i);
-                const uint32_t w1 = w0i + 1 < wpr ? __ldg(words + w0i + 1) : 0u; // bits past the end read as zero
-                const uint32_t w2 = w0i + 2 < wpr ? __ldg(words + w0i + 2) : 0u;
-                const uint64_t lo = (uint64_t) w0 | ((uint64_t) w1 << 32);
-                const uint64_t hi = (uint64_t) w1 | ((uint64_t) w2 << 32);
-#pragma unroll
-                for (int j = 0; j < 16; j += g) {
-                    const int rel = (K - 1 - (kq + j + g - 1)) * kb - w0i * 32;
-                    uint32_t idx = (uint32_t) ((rel < 32 ? lo >> rel : hi >> (rel - 32)) & 4095u);
-                    if constexpr (FMT <= INK2_HT3) {
-                        idx = (uint32_t) (idx * 0x9E3779B1u) >> (32 - l2);
-                    }
-#pragma unroll
-                    for (int t = 0; t < g; ++t) {
-                        wdst[(j + t) * (INK2_TILE_BM + 4)] = tab[idx * g + t];
-                    }
-                }
-            } else if constexpr (FMT == INK2_NVFP4) {
-                const uint2 c = __ldg((const uint2 *) (crow + kq / 2));
-                const float bs = tab[__ldg(scales + (int64_t) (r0 + dr) * (K / 16) + kq / 16)];
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const uint32_t nib = ((j < 8 ? c.x : c.y) >> ((j & 7) * 4)) & 0xF;
-                    const float mag = (float) ((0xC8643210u >> ((nib & 7) * 4)) & 0xF) * 0.5f;
-                    const float v = __int_as_float(__float_as_int(mag) | (int) ((nib & 8) << 28));
-                    wdst[j * (INK2_TILE_BM + 4)] = v * bs;
-                }
-            } else if constexpr (FMT == INK2_LM8) {
-                const uint4 c = __ldg((const uint4 *) (crow + kq));
-                const uint32_t cw[4] = { c.x, c.y, c.z, c.w };
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    wdst[j * (INK2_TILE_BM + 4)] = tab[(cw[j / 4] >> ((j % 4) * 8)) & 0xFF];
-                }
-            } else {
-                const uint32_t * cp = (const uint32_t *) (crow + kq * 6 / 8);
-                const uint64_t lo = (uint64_t) __ldg(cp) | ((uint64_t) __ldg(cp + 1) << 32);
-                const uint64_t hi = (uint64_t) __ldg(cp + 1) | ((uint64_t) __ldg(cp + 2) << 32);
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const int b = 6 * j;
-                    wdst[j * (INK2_TILE_BM + 4)] = tab[(b < 32 ? lo >> b : hi >> (b - 32)) & 63u];
-                }
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                Ws[(dk + j) * (INK2_TILE_BM + 4) + dr] = 0.0f;
-            }
-        }
-        // activations
-        {
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (xsrc) {
-                v = __ldg((const float4 *) (xsrc + k0 + xk));
-            }
-            Xs[(xk + 0) * (INK2_TILE_BN + 4) + xc] = v.x;
-            Xs[(xk + 1) * (INK2_TILE_BN + 4) + xc] = v.y;
-            Xs[(xk + 2) * (INK2_TILE_BN + 4) + xc] = v.z;
-            Xs[(xk + 3) * (INK2_TILE_BN + 4) + xc] = v.w;
-        }
-        __syncthreads();
-#pragma unroll 8
-        for (int kk = 0; kk < INK2_TILE_BK; ++kk) {
-            const float4 w = *(const float4 *) (Ws + kk * (INK2_TILE_BM + 4) + ty * 4);
-            const float4 x = *(const float4 *) (Xs + kk * (INK2_TILE_BN + 4) + tx * 4);
-            const float wv[4] = { w.x, w.y, w.z, w.w };
-            const float xv[4] = { x.x, x.y, x.z, x.w };
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    acc[i][j] += wv[i] * xv[j];
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int r = r0 + ty * 4 + i;
-        if (r >= a.M) {
-            continue;
-        }
-        float sc = outer;
-        if constexpr (FMT != INK2_NVFP4) {
-            sc = ink2_f16_to_f32(((const uint16_t *) scales)[r]);
-        }
-        const int row = a.row_map ? a.row_map[r] : r;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int o = s_o[tx * 4 + j];
-            if (o >= 0) {
-                a.y[(int64_t) o * a.M_out + row] = acc[i][j] * sc;
-            }
-        }
+    // each field picked from its own parameter slot (an indexed read would copy the struct to local memory)
+#define INK2_DSEL(f) (set == 4 ? A.f[4] : set == 3 ? A.f[3] : set == 2 ? A.f[2] : set == 1 ? A.f[1] : A.f[0])
+    const int64_t * d = A.desc + 3 * set;
+    const uint8_t * codes  = (const uint8_t *) (intptr_t) d[0];
+    const uint8_t * scales = (const uint8_t *) (intptr_t) d[1];
+    const void    * table  = (const void *) (intptr_t) d[2];
+    const float   * x      = INK2_DSEL(x);
+    float         * y      = INK2_DSEL(y);
+    const int fmt = INK2_DSEL(fmt), M = INK2_DSEL(M), rpb = INK2_DSEL(rpb), n_tab = INK2_DSEL(n_tab);
+    const int row_bytes = INK2_DSEL(row_bytes);
+    const int bx = b - INK2_DSEL(blk);
+#undef INK2_DSEL
+    switch (fmt) {
+        case INK2_HT2:  ink2_multi_body<INK2_HT2,  true> (codes, scales, table, x, y, M, A.K, rpb, n_tab, row_bytes, A.xcs, bx, smem); break;
+        case INK2_HT3:  ink2_multi_body<INK2_HT3,  true> (codes, scales, table, x, y, M, A.K, rpb, n_tab, row_bytes, A.xcs, bx, smem); break;
+        case INK2_RTR4: ink2_multi_body<INK2_RTR4, true> (codes, scales, table, x, y, M, A.K, rpb, n_tab, row_bytes, A.xcs, bx, smem); break;
+        case INK2_LM6:  ink2_multi_body<INK2_LM6,  false>(codes, scales, table, x, y, M, A.K, rpb, n_tab, row_bytes, A.xcs, bx, smem); break;
+        case INK2_LM8:  ink2_multi_body<INK2_LM8,  false>(codes, scales, table, x, y, M, A.K, rpb, n_tab, row_bytes, A.xcs, bx, smem); break;
+        default: break;
     }
 }
 
-template <int FMT>
-static bool ink2_launch_tile(ggml_backend_cuda_context & ctx, const ink2_args & a, int n_slab, cudaStream_t stream) {
-    int n_tab, row_bytes;
-    if constexpr (FMT <= INK2_RTR4) {
-        const ink2_trellis_params p = ink2_trellis(FMT);
-        n_tab = (1 << p.log2K) * p.g;
-        row_bytes = a.K * p.k / 8;
-    } else if constexpr (FMT == INK2_LM6) {
-        n_tab = 64;
-        row_bytes = a.K * 6 / 8;
-    } else if constexpr (FMT == INK2_LM8) {
-        n_tab = 256;
-        row_bytes = a.K;
-    } else {
-        n_tab = 256;
-        row_bytes = a.K / 2;
-    }
-    const int64_t nb_e = a.ids ? a.codes_nb_e : 0;
-    if (a.K % INK2_TILE_BK != 0 || (uintptr_t) a.x % 16 != 0 || row_bytes % 4 != 0 || (uintptr_t) a.codes % 16 != 0 ||
-        nb_e % 16 != 0 || (FMT == INK2_LM8 && row_bytes % 16 != 0) || (FMT == INK2_NVFP4 && row_bytes % 8 != 0)) {
+static __global__ void __launch_bounds__(INK2_VEC_WARPS * WARP_SIZE, 4) ink2_mul_mat_desc_kernel(const ink2_desc_args A) {
+    ink2_mul_mat_desc_body(A);
+}
+
+// false when a set's format or layout is outside the merged kernel (the same checks as ink2_launch_multi, but the
+// matrices' pointers are device-side: mul_mat_desc checks their 16-byte alignment when it builds the node)
+static bool ink2_launch_desc(ink2_desc_args & A, int n, cudaStream_t stream) {
+    static const bool no_chunk = getenv("GGML_INK2_NO_CHUNK") != nullptr;
+    static const int tab16 = getenv("GGML_INK2_TAB16") ? atoi(getenv("GGML_INK2_TAB16")) : 3;
+    static const bool xpad = !getenv("GGML_INK2_XPAD") || atoi(getenv("GGML_INK2_XPAD")) != 0;
+    static const int rows_div = getenv("GGML_INK2_CHUNK_DIV") ? atoi(getenv("GGML_INK2_CHUNK_DIV")) : 448;
+    if (no_chunk || n < 1 || n > INK2_DESC_SETS) {
         return false;
     }
-    const size_t smem = (size_t) (n_tab + INK2_TILE_BK * (INK2_TILE_BM + 4) + INK2_TILE_BK * (INK2_TILE_BN + 4)) *
-                        sizeof(float);
+    const int K = A.K;
+    A.xcs = xpad ? 20 : 16;
+    const int x_floats = K / 16 * A.xcs;
+    if (K % 16 != 0 || K > INK2_CHUNK_MAXC * WARP_SIZE * 16) {
+        return false;
+    }
+    size_t smem = 0;
+    int blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        const int fmt = A.fmt[i];
+        int n_tab, row_bytes;
+        bool th = false;
+        if (fmt == INK2_HT2 || fmt == INK2_HT3 || fmt == INK2_RTR4) {
+            const ink2_trellis_params p = ink2_trellis(fmt);
+            n_tab = (1 << p.log2K) * p.g;
+            row_bytes = K * p.k / 8;
+            th = n_tab % 8 == 0 && (tab16 & (p.hashed ? 2 : 1));
+            if (!th) {
+                return false;
+            }
+        } else if (fmt == INK2_LM6) {
+            n_tab = 64;
+            row_bytes = K * 6 / 8;
+        } else if (fmt == INK2_LM8) {
+            n_tab = 256;
+            row_bytes = K;
+        } else {
+            return false;
+        }
+        if ((uintptr_t) A.x[i] % 16 != 0 || row_bytes % 4 != 0 || (fmt == INK2_LM8 && row_bytes % 16 != 0)) {
+            return false;
+        }
+        smem = std::max(smem, (size_t) ((th ? n_tab / 2 : n_tab) + x_floats) * sizeof(float));
+        // the rows per block of ink2_launch_multi
+        const int pass = 2 * INK2_VEC_WARPS;
+        int rpb = (int) (((int64_t) A.M[i] + rows_div - 1) / rows_div);
+        rpb = std::max(pass, std::min(std::max(64, pass), (rpb + pass - 1) / pass * pass));
+        A.n_tab[i] = n_tab;
+        A.row_bytes[i] = row_bytes;
+        A.rpb[i] = rpb;
+        A.blk[i] = blocks;
+        blocks += (A.M[i] + rpb - 1) / rpb;
+    }
     if (smem > 48 * 1024) {
         return false;
     }
-    ggml_cuda_pool_alloc<int> list(ctx.pool());
-    ggml_cuda_pool_alloc<int> counts(ctx.pool());
-    int cap = 0;
-    if (a.ids) {
-        cap = a.N; // an expert is chosen at most once per token
-        list.alloc((size_t) n_slab * cap);
-        counts.alloc(n_slab);
-        ink2_route_kernel<<<n_slab, 256, 0, stream>>>(a.ids, a.map, FMT, a.n_exp, a.n_used * a.N, cap, list.get(),
-                                                      counts.get());
+    for (int i = n; i <= INK2_DESC_SETS; ++i) {
+        A.blk[i] = blocks;
     }
-    const dim3 grid((a.M + INK2_TILE_BM - 1) / INK2_TILE_BM, (a.N + INK2_TILE_BN - 1) / INK2_TILE_BN,
-                    a.ids ? n_slab : 1);
-    ink2_mul_mat_tile_kernel<FMT><<<grid, INK2_TILE_THREADS, smem, stream>>>(
-        a, a.ids ? list.get() : nullptr, a.ids ? counts.get() : nullptr, cap, n_tab, row_bytes);
+    ink2_mul_mat_desc_kernel<<<blocks, INK2_VEC_WARPS * WARP_SIZE, smem, stream>>>(A);
     return true;
 }
 
@@ -1358,9 +1114,71 @@ static void ggml_cuda_op_ink2_mul_mat_multi(ggml_backend_cuda_context & ctx, ggm
     }
 }
 
+// the sets of mul_mat_desc (op param 4 = n; src[0] the I64 table, src[1] = x): one launch. When the launch does not take
+// them, the table is read back and each set runs as its own single-matrix op, as the two-launch path runs it
+static void ggml_cuda_op_ink2_mul_mat_desc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int n = ggml_get_op_params_i32(dst, 4);
+    const int slice0 = ggml_get_op_params_i32(dst, 15);
+    const ggml_tensor * desc = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    GGML_ASSERT(n >= 1 && n <= INK2_DESC_SETS && x->ne[1] == 1);
+    cudaStream_t stream = ctx.stream();
+    ink2_desc_args A = {};
+    A.desc = (const int64_t *) desc->data;
+    A.K = (int) x->ne[0];
+    int64_t off = 0;
+    for (int i = 0; i < n; ++i) {
+        A.x[i] = (const float *) ((const char *) x->data + (slice0 + i) * x->nb[2]);
+        A.y[i] = (float *) dst->data + off;
+        A.fmt[i] = ggml_get_op_params_i32(dst, 5 + i);
+        A.M[i] = ggml_get_op_params_i32(dst, 10 + i);
+        off += A.M[i];
+    }
+    if (ink2_launch_desc(A, n, stream)) {
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    static bool warned = false;
+    if (!warned) {
+        warned = true;
+        fprintf(stderr, "%s: ink2 attention descriptor launch not taken, running the sets one by one\n", __func__);
+    }
+    int64_t h[3 * INK2_DESC_SETS] = {};
+    CUDA_CHECK(cudaMemcpyAsync(h, desc->data, 3 * n * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (int i = 0; i < n; ++i) {
+        ggml_tensor cod = {}, sca = {}, tab = {};
+        cod.data = (void *) (intptr_t) h[3 * i + 0];
+        sca.data = (void *) (intptr_t) h[3 * i + 1];
+        tab.data = (void *) (intptr_t) h[3 * i + 2];
+        ggml_tensor xi = *x;
+        xi.data  = (void *) A.x[i];
+        xi.ne[2] = 1;
+        xi.nb[3] = xi.nb[2];
+        ggml_tensor d = *dst;
+        memset(d.src, 0, sizeof(d.src));
+        d.src[0] = &cod;
+        d.src[1] = &sca;
+        d.src[2] = &tab;
+        d.src[4] = &xi;
+        d.data   = A.y[i];
+        d.ne[0]  = A.M[i];
+        d.ne[1]  = 1;
+        d.nb[1]  = d.nb[2] = d.nb[3] = A.M[i] * sizeof(float);
+        memset(d.op_params, 0, sizeof(d.op_params));
+        const int32_t params[3] = { A.fmt[i], A.M[i], A.K };
+        memcpy(d.op_params, params, sizeof(params));
+        ggml_cuda_op_ink2_mul_mat(ctx, &d);
+    }
+}
+
 void ggml_cuda_op_ink2_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_get_op_params_i32(dst, 4) > 0) {
-        ggml_cuda_op_ink2_mul_mat_multi(ctx, dst);
+        if (dst->src[0]->type == GGML_TYPE_I64) {
+            ggml_cuda_op_ink2_mul_mat_desc(ctx, dst);
+        } else {
+            ggml_cuda_op_ink2_mul_mat_multi(ctx, dst);
+        }
         return;
     }
     const ggml_tensor * codes  = dst->src[0];
@@ -1454,21 +1272,7 @@ void ggml_cuda_op_ink2_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     static const bool no_tile = getenv("GGML_INK2_NO_TILE") != nullptr;
     if (!no_tile && a.N > INK2_TILE_MIN_N) {
-        bool done = false;
-        switch (fmt) {
-            case INK2_HT1:   done = ink2_launch_tile<INK2_HT1>  (ctx, a, n_slab, stream); break;
-            case INK2_HT2:   done = ink2_launch_tile<INK2_HT2>  (ctx, a, n_slab, stream); break;
-            case INK2_HT3:   done = ink2_launch_tile<INK2_HT3>  (ctx, a, n_slab, stream); break;
-            case INK2_RTR1:  done = ink2_launch_tile<INK2_RTR1> (ctx, a, n_slab, stream); break;
-            case INK2_RTR2:  done = ink2_launch_tile<INK2_RTR2> (ctx, a, n_slab, stream); break;
-            case INK2_RTR3:  done = ink2_launch_tile<INK2_RTR3> (ctx, a, n_slab, stream); break;
-            case INK2_RTR4:  done = ink2_launch_tile<INK2_RTR4> (ctx, a, n_slab, stream); break;
-            case INK2_NVFP4: done = ink2_launch_tile<INK2_NVFP4>(ctx, a, n_slab, stream); break;
-            case INK2_LM6:   done = ink2_launch_tile<INK2_LM6>  (ctx, a, n_slab, stream); break;
-            case INK2_LM8:   done = ink2_launch_tile<INK2_LM8>  (ctx, a, n_slab, stream); break;
-            default: GGML_ABORT("ink2: unknown format %d", fmt);
-        }
-        if (done) {
+        if (ink2_tile_launch(ctx, a, fmt, n_slab, stream)) {
             CUDA_CHECK(cudaGetLastError());
             return;
         }

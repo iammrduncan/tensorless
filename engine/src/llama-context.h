@@ -443,8 +443,9 @@ private:
 
     bool has_evaluated_once = false;
 
-    // an outputless batch (or two) that decode has not applied yet; the next batch of the same kind merges with it
-    // into one ubatch of up to 2 * n_ubatch tokens. Flushed before any op that could read or change the memory.
+    // outputless batches that decode has not applied yet. They merge into one ubatch of up to llama_pend_group() * n_ubatch
+    // tokens: the batch that fills the group runs it, and a batch that does not fit flushes the held run first.
+    // Flushed before any op that could read or change the memory.
     struct pending_batch {
         std::vector<llama_token>  tok;
         std::vector<llama_pos>    pos;
