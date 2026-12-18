@@ -711,6 +711,11 @@ bool ggml_cuda_pn_h2_sm60_applies(ggml_type src0_type, const char * name, int64_
            m % PN_H2_WIDE_BM == 0 && n > 4 && k % (2 * PN_H2_BK) == 0 && s01 == k && s11 == k && ldc == m;
 }
 
+bool ggml_cuda_q2_h2_sm60_applies(ggml_type src0_type, int64_t m, int64_t n, int64_t k, int64_t s01, int64_t s11, int64_t ldc) {
+    return src0_type == GGML_TYPE_Q2_0 && m % PN_H2_WIDE_BM == 0 && n > 8 && k % (2 * PN_H2_BK) == 0 &&
+           s01 == k && s11 == k && ldc == m;
+}
+
 void ggml_cuda_pn_h2_sm60(cudaStream_t stream, const float * A, const half * B, float * C, int64_t m, int64_t n, int64_t k, int seg) {
     pn_h2_sm60_launch<false>(stream, A, B, C, m, n, k, nullptr, seg);
     CUDA_CHECK(cudaGetLastError());

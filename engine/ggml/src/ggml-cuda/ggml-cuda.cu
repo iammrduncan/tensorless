@@ -1826,6 +1826,23 @@ static void ggml_cuda_pn_prefetch_lookahead(ggml_backend_cuda_context & ctx, con
     }
 }
 
+// The batched Q2_0 MUL_MAT that the F32 chain's h2 route takes (ggml_cuda_mul_mat_cublas_impl): its weight is converted to fp16
+// straight from the codes, which is the fp16 the h2 GEMM rounds from the fp32 copy, so the output bits do not change. The shape
+// rules are the route's own: a contiguous weight, a contiguous F32 src1 of one 2D matrix, and not the chunked GEMM above 1024 columns.
+static bool ggml_cuda_q2_h2_f16_applies(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static const bool chunk_gemm = getenv("GGML_CUDA_PREFILL_CHUNK_GEMM") != nullptr;
+    if (src0->type != GGML_TYPE_Q2_0 || !ggml_is_contiguously_allocated(src0) || src1->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src1) || src1->ne[2] != 1 || src1->ne[3] != 1 || (chunk_gemm && src1->ne[1] > 1024)) {
+        return false;
+    }
+    return ggml_cuda_q2_h2_sm60_applies(src0->type, dst->ne[0], src1->ne[1], src1->ne[0], src0->ne[0], src1->ne[0], dst->ne[0]);
+}
+
+// A batched Q2_0 MUL_MAT on that route: a SWIGLU pair of these can take the GLU as the GEMM epilogue (ggml_cuda_try_pn_glu).
+static bool ggml_cuda_q2_batched_mul_mat(const ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT && ggml_cuda_q2_h2_f16_applies(node->src[0], node->src[1], node);
+}
+
 template<ggml_type compute_type>
 static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
@@ -1861,6 +1878,9 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
     ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
     ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
+    // a Q2_0 weight on the F32 chain's h2 route is held as fp16 (src0_h16), not as the fp32 copy src0_alloc
+    ggml_cuda_pool_alloc<half> src0_h16(ctx.pool());
+    const bool q2_h2_f16 = compute_type == GGML_TYPE_F32 && ggml_cuda_q2_h2_f16_applies(src0, src1, dst);
 
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
@@ -1898,6 +1918,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_ptr = (const cuda_t *) src0->data;
     } else if (pn_pf_ptr != nullptr) {
         src0_ptr = (const cuda_t *) pn_pf_ptr;
+        const size_t src0_bs = ggml_blck_size(src0->type);
+        s01 *= src0_bs;
+        s02 *= src0_bs;
+        s03 *= src0_bs;
+    } else if (q2_h2_f16) {
+        // the h2 route's fp16 weight, straight from the codes: the values of the fp32 copy below, rounded to half
+        src0_h16.alloc(ggml_nelements(src0));
+        ggml_cuda_pn_to_fp16(src0->type, src0->data, src0_h16.get(), ggml_nelements(src0), main_stream);
         const size_t src0_bs = ggml_blck_size(src0->type);
         s01 *= src0_bs;
         s02 *= src0_bs;
@@ -2146,12 +2174,23 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                 (const float *) beta,  (float *) dst_ptr + c*ne0, ne0));
                 }
             }
-        } else if (ggml_cuda_pn_h2_sm60_applies(src0->type, src0->name, ne01, ne11_c, ne10, s01, s11, ne0)) {
-            // Depth-gated half2 GEMM for the last blocks' batched PN MUL_MAT (K/V projections keep the chain).
+        } else if (ggml_cuda_pn_h2_sm60_applies(src0->type, src0->name, ne01, ne11_c, ne10, s01, s11, ne0) ||
+                   ggml_cuda_q2_h2_sm60_applies(src0->type, ne01, ne11_c, ne10, s01, s11, ne0)) {
+            // Depth-gated half2 GEMM for the last blocks' batched PN MUL_MAT (K/V projections keep the chain); Q2_0 prefill
+            // ubatches take it at every depth on their fp32-dequantized weight.
             ggml_cuda_pool_alloc<half> b16(ctx.pool(), ggml_cuda_pn_h2_b_elems(ne01, ne11_c, ne10));
             ggml_cuda_pn_b_to_fp16(main_stream, (const float *) src1_ptr, b16.get(), ne01, ne11_c, ne10);
-            const int pn_h2_seg = ggml_cuda_pn_h2_sm60_seg(src0->name);
-            if (pn_glu_req.dst == dst) {
+            const int pn_h2_seg = src0->type == GGML_TYPE_Q2_0 ? 0 : ggml_cuda_pn_h2_sm60_seg(src0->name);
+            if (q2_h2_f16) {
+                // the same GEMM on the fp16 weight (src0_h16), which holds the fp32 copy's values rounded to half
+                if (pn_glu_req.dst == dst) {
+                    ggml_cuda_pn_h2_sm60_glu_f16(main_stream, src0_h16.get(), b16.get(), pn_glu_req.other, pn_glu_req.out,
+                                                 pn_glu_req.mine_is_gate, ne01, ne11_c, ne10, pn_h2_seg);
+                    pn_glu_req.consumed = true;
+                } else {
+                    ggml_cuda_pn_h2_sm60_f16(main_stream, src0_h16.get(), b16.get(), (float *) dst_ptr, ne01, ne11_c, ne10, pn_h2_seg);
+                }
+            } else if (pn_glu_req.dst == dst) {
                 ggml_cuda_pn_h2_sm60_glu(main_stream, (const float *) src0_ptr, b16.get(), pn_glu_req.other, pn_glu_req.out,
                                          pn_glu_req.mine_is_gate, ne01, ne11_c, ne10, pn_h2_seg);
                 pn_glu_req.consumed = true;
@@ -5032,7 +5071,8 @@ static bool ggml_cuda_try_pn_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * 
     ggml_tensor * a   = cgraph->nodes[i];
     ggml_tensor * b   = cgraph->nodes[i + 1];
     ggml_tensor * glu = cgraph->nodes[i + 2];
-    if (!ggml_cuda_pn_batched_mul_mat(a) || !ggml_cuda_pn_batched_mul_mat(b) || glu->op != GGML_OP_GLU ||
+    if (!(ggml_cuda_pn_batched_mul_mat(a) || ggml_cuda_q2_batched_mul_mat(a)) ||
+        !(ggml_cuda_pn_batched_mul_mat(b) || ggml_cuda_q2_batched_mul_mat(b)) || glu->op != GGML_OP_GLU ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
         return false;
     }

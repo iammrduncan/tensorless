@@ -14,6 +14,8 @@ void ggml_cuda_pn_gemm_sm60(cudaStream_t stream, const float * A, const float * 
 // MUL_MAT of the last blocks, excluding attn_k and attn_v; name is the weight's tensor name ("blk.N.<tensor>.weight").
 bool ggml_cuda_pn_h2_sm60_applies(ggml_type src0_type, const char * name, int64_t m, int64_t n, int64_t k,
                                   int64_t s01, int64_t s11, int64_t ldc);
+// Batched Q2_0 MUL_MAT (n > 8, the prefill ubatches): the same half2 GEMM on the fp32-dequantized weight, seg 0 at every depth.
+bool ggml_cuda_q2_h2_sm60_applies(ggml_type src0_type, int64_t m, int64_t n, int64_t k, int64_t s01, int64_t s11, int64_t ldc);
 // seg: the weight's chain depth from ggml_cuda_pn_h2_sm60_seg(name) (0 = the 32-deep chains).
 void ggml_cuda_pn_h2_sm60(cudaStream_t stream, const float * A, const half * B, float * C, int64_t m, int64_t n, int64_t k, int seg);
 // The same GEMM on fp16 weights: A holds the values ggml_cuda_pn_h2_sm60 rounds to half when it stages fp32 A, so the

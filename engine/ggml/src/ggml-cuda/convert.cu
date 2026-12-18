@@ -1243,6 +1243,39 @@ static void dequantize_pn_f16_vec8_cuda(const void * vx, half * y, const int64_t
     dequantize_pn_f16_vec8<qk><<<nblocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, (uint4 *) y, n8);
 }
 
+// Q2_0 to fp16 for the same h2 GEMM: the values dequantize_q2_0 gives, (c - 1) * d in fp32, rounded once to half (exact: a
+// code times an fp16 scale). One thread writes the 8 halves of weights 8p..8p+7 of its block, whose codes are qs bytes 2p and
+// 2p + 1 (weight 8p + j is bits 2j, 2j + 1): one 16-byte store, as in dequantize_pn_f16_vec8.
+static __global__ void dequantize_q2_0_f16_vec8(const void * __restrict__ vx, uint4 * __restrict__ y, const uint32_t n8) {
+    const uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= n8) {
+        return;
+    }
+    constexpr uint32_t hslots = QK2_0 / 8;    // 16-byte stores per block
+    const uint32_t ib = g / hslots;
+    const uint32_t p  = g % hslots;
+    const block_q2_0 * x = (const block_q2_0 *) vx + ib;
+    const float    d = __half2float(x->d);
+    const uint32_t w = x->qs[2*p] | ((uint32_t) x->qs[2*p + 1] << 8);
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = (float) ((int) ((w >> (2*j)) & 3) - 1) * d;
+    }
+    const uint2 lo = pn_pack_f16x4(make_float4(v[0], v[1], v[2], v[3]));
+    const uint2 hi = pn_pack_f16x4(make_float4(v[4], v[5], v[6], v[7]));
+    y[ib * hslots + p] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+static void dequantize_q2_0_f16_vec8_cuda(const void * vx, half * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK2_0 == 0);
+    GGML_ASSERT(k/8 <= UINT32_MAX);
+    GGML_ASSERT(((uintptr_t) y & 15) == 0);
+    const uint32_t n8     = (uint32_t) (k/8);
+    const uint32_t nblocks = (n8 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+    dequantize_q2_0_f16_vec8<<<nblocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, (uint4 *) y, n8);
+}
+
 void ggml_cuda_pn_to_fp16(ggml_type type, const void * x, half * y, int64_t k, cudaStream_t stream) {
     switch (type) {
         case GGML_TYPE_PN3T:
@@ -1250,6 +1283,9 @@ void ggml_cuda_pn_to_fp16(ggml_type type, const void * x, half * y, int64_t k, c
             break;
         case GGML_TYPE_PN4T:
             dequantize_pn_f16_vec8_cuda<QK_PN4T>(x, y, k, stream);
+            break;
+        case GGML_TYPE_Q2_0:
+            dequantize_q2_0_f16_vec8_cuda(x, y, k, stream);
             break;
         default:
             GGML_ABORT("ggml_cuda_pn_to_fp16: unsupported type %s", ggml_type_name(type));
